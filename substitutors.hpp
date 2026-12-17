@@ -52,6 +52,8 @@ struct InlineContext {
 
     /// Collected footnotes.  May be nullptr if footnotes are not needed.
     std::vector<FootnoteEntry>* footnotes = nullptr;
+
+    bool warn_on_missing_attribute = true;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -254,10 +256,20 @@ namespace detail {
 // 3. Attribute references
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Interactive callers collect warnings locally, never by redirecting stderr.
+inline void report_warning(std::string message, std::vector<std::string>* diagnostics) {
+    if (diagnostics) {
+        diagnostics->push_back(std::move(message));
+    } else {
+        std::cerr << "asciiquack: WARNING: " << message << '\n';
+    }
+}
+
 /// Expand {attribute-name} references using the supplied attribute map.
 [[nodiscard]] inline std::string sub_attributes(
         const std::string&                                    text,
-        const std::unordered_map<std::string, std::string>&   attrs)
+        const std::unordered_map<std::string, std::string>&   attrs,
+        bool warn = true, std::vector<std::string>* diagnostics = nullptr)
 {
     // Fast path: no opening brace → nothing to do.
     if (text.find('{') == std::string::npos) { return text; }
@@ -299,9 +311,8 @@ namespace detail {
             } else if (missing_policy == "drop") {
                 // drop: replace with empty string
             } else {
-                if (missing_policy == "warn") {
-                    std::cerr << "asciiquack: WARNING: skipping reference to missing attribute: "
-                              << name << "\n";
+                if (warn && missing_policy == "warn") {
+                    report_warning("skipping reference to missing attribute: " + name, diagnostics);
                 }
                 out.append(text, i, j - i + 1);  // leave {name} as-is
             }
@@ -841,7 +852,7 @@ namespace detail {
 
     s = sub_specialchars(s);
     s = sub_quotes(s);
-    s = sub_attributes(s, attrs);
+    s = sub_attributes(s, attrs, !ctx || ctx->warn_on_missing_attribute);
     s = sub_replacements(s);
     s = sub_macros(s);
     if (ctx) { s = sub_macros_with_ctx(s, *ctx); }

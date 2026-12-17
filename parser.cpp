@@ -20,7 +20,6 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -47,6 +46,46 @@ bool is_blank(std::string_view line) noexcept {
 bool is_line_comment(std::string_view line) noexcept {
     return line.size() >= 2 && line[0] == '/' && line[1] == '/' &&
            (line.size() == 2 || line[2] != '/');
+}
+
+bool is_comment_delimiter(std::string_view line) noexcept {
+    return line.size() >= 4 && line.find_first_not_of('/') == std::string_view::npos;
+}
+
+// Directives and comments belong to the block dispatcher, not to the
+// preceding paragraph or list item's inline text.
+bool is_preprocessor_line(std::string_view line) noexcept {
+    return is_line_comment(line) || is_comment_delimiter(line) ||
+           line.substr(0, 7) == "ifdef::" || line.substr(0, 8) == "ifndef::" ||
+           line.substr(0, 7) == "endif::" ||
+           (line.size() > 9 && (line.substr(0, 9) == "ifeval::[" || line.substr(0, 9) == "include::"));
+}
+
+/// Bound recursion for both compound blocks and directly nested lists.
+Document* parser_document(Block& parent) {
+    Block* node = &parent;
+    for (int depth = 0; node->parent(); ++depth) {
+        if (depth >= 48) { throw std::length_error("block nesting limit exceeded"); }
+        node = node->parent();
+    }
+    return dynamic_cast<Document*>(node);
+}
+
+int mapped_line(const Reader& reader, const Document* doc) noexcept {
+    return doc && doc->sourcemap() ? reader.source_line() : 0;
+}
+
+void warn_unclosed(Document* doc, const std::string& delimiter) {
+    report_warning("unclosed block: expected '" + delimiter + "' before end of document",
+                   doc ? doc->diagnostic_sink() : nullptr);
+}
+
+std::vector<std::string> read_delimited_lines(Reader& reader, Document* doc,
+                                               const std::string& delimiter) {
+    bool closed;
+    auto lines = reader.read_lines_until(delimiter, &closed);
+    if (!closed && doc && doc->sourcemap()) { warn_unclosed(doc, delimiter); }
+    return lines;
 }
 
 /// Trim leading and trailing ASCII whitespace from @p s in-place.
@@ -290,32 +329,18 @@ bool evaluate_attr_condition(const std::string& attr_spec,
 }
 
 /// Skip lines from @p reader until a matching endif:: directive (or EOF).
-/// Supports one level of nesting.
 void skip_conditional_block(Reader& reader) {
     int depth = 1;
     while (reader.has_more_lines() && depth > 0) {
         auto opt = reader.read_line();
         if (!opt) { break; }
-        const std::string& l = *opt;
-
-        // Detect nested conditional openings (multi-line form only)
-        if (l.size() > 7) {
-            bool is_open = (l.substr(0, 7) == "ifdef::" ||
-                            l.substr(0, 8) == "ifndef::" ||
-                            l.substr(0, 9) == "ifeval::");
-            if (is_open) {
-                // Only multi-line forms (empty bracket at end) deepen nesting
-                if (!l.empty() && l.back() == ']') {
-                    auto br = l.rfind('[');
-                    if (br != std::string::npos &&
-                        br + 2 == l.size() && l.back() == ']') {
-                        ++depth;
-                        continue;
-                    }
-                }
-            }
-        }
-        if (l.size() >= 7 && l.substr(0, 7) == "endif::") {
+        std::string_view l = *opt;
+        // ifeval always opens a block. ifdef/ifndef also have an inline form.
+        if (l.substr(0, 9) == "ifeval::[" ||
+            ((l.substr(0, 7) == "ifdef::" || l.substr(0, 8) == "ifndef::") &&
+             l.substr(l.size() - 2) == "[]")) {
+            ++depth;
+        } else if (l.substr(0, 7) == "endif::") {
             --depth;
         }
     }
@@ -357,9 +382,9 @@ bool handle_conditional(const std::string& line, Reader& reader, const Document*
 
 /// Evaluate a basic ifeval expression of the form:  lhs op rhs
 /// where lhs/rhs are "string", {attr}, or numeric literals.
-bool evaluate_ifeval(const std::string& expr, const Document& doc) {
+bool evaluate_ifeval(const std::string& expr, Document& doc) {
     // Expand attribute references in the expression
-    std::string expanded = sub_attributes(expr, doc.attributes());
+    std::string expanded = sub_attributes(expr, doc.attributes(), true, doc.diagnostic_sink());
     trim(expanded);
 
     // Find the leftmost two- or one-character comparison operator.
@@ -443,7 +468,7 @@ void handle_include(const std::string& line, Reader& reader, Document& doc) {
     if (path_str.empty()) { return; }
 
     // Expand attribute references in the path
-    path_str = sub_attributes(path_str, doc.attributes());
+    path_str = sub_attributes(path_str, doc.attributes(), true, doc.diagnostic_sink());
 
     // Resolve path relative to the document's base directory
     namespace fs = std::filesystem;
@@ -481,8 +506,7 @@ void handle_include(const std::string& line, Reader& reader, Document& doc) {
     // Read the file
     std::ifstream file(target_path);
     if (!file.is_open()) {
-        std::cerr << "asciiquack: WARNING: include file not found: "
-                  << target_path.string() << '\n';
+        report_warning("include file not found: " + target_path.string(), doc.diagnostic_sink());
         return;
     }
 
@@ -726,6 +750,7 @@ DocumentPtr Parser::parse(Reader& reader, const ParseOptions& opts) {
     auto doc = std::make_shared<Document>();
 
     // Apply pre-set options
+    doc->sourcemap_ = opts.sourcemap;
     doc->set_safe_mode(opts.safe_mode);
     doc->set_doctype(opts.doctype);
     doc->set_backend(opts.backend);
@@ -771,6 +796,7 @@ DocumentPtr Parser::parse_string(const std::string&  content,
 
 void Parser::parse_document_header(Reader& reader, Document& doc) {
     reader.skip_blank_lines();
+    while (parse_comment(reader, &doc)) { reader.skip_blank_lines(); }
     if (!reader.has_more_lines()) { return; }
 
     // ── Document title ────────────────────────────────────────────────────────
@@ -778,6 +804,7 @@ void Parser::parse_document_header(Reader& reader, Document& doc) {
         auto peeked = reader.peek_line();
         if (!peeked) { return; }
         std::string line{*peeked};
+        const int title_line_number = mapped_line(reader, &doc);
 
         int lvl = section_level(line);
         bool setext_title = false;
@@ -791,7 +818,7 @@ void Parser::parse_document_header(Reader& reader, Document& doc) {
             // Setext-style (two-line) title: text on line 1, ==... on line 2
             // The first line must look like title text: not a block attribute [...]
             // or attribute entry :name: or comment //.
-            bool candidate_title = !line.empty() &&
+            bool candidate_title = lvl < 0 && !line.empty() && !classify_delimiter(line) &&
                                    line[0] != '[' && line[0] != ':' &&
                                    line.compare(0, 2, "//") != 0;
             if (candidate_title) {
@@ -813,6 +840,7 @@ void Parser::parse_document_header(Reader& reader, Document& doc) {
         if (lvl == 0 || setext_title) {
             std::string title = section_title_text(title_line);
             doc.set_doctitle(title);
+            doc.set_source_range(title_line_number, title_line_number);
             doc.header().has_header = true;
 
             // For doctype: manpage, parse "name(volnum)" from the title
@@ -845,7 +873,8 @@ void Parser::parse_document_header(Reader& reader, Document& doc) {
             if (doc.id().empty()) { doc.set_id(doc_id); }
 
             // ── Author line ───────────────────────────────────────────────────
-            reader.skip_blank_lines();
+            // A blank line ends the author field; short body paragraphs are
+            // otherwise indistinguishable from names.
             if (!reader.has_more_lines()) { return; }
             {
                 auto ap = reader.peek_line();
@@ -956,6 +985,7 @@ bool Parser::parse_attribute_entry(Reader& reader, Document& doc) {
     auto result = try_parse_attribute_entry(line);
     if (!result) { return false; }
 
+    const int first = mapped_line(reader, &doc);
     reader.skip_line();  // consume the first (and possibly only) attribute line
 
     auto& [name, value] = *result;
@@ -976,9 +1006,17 @@ bool Parser::parse_attribute_entry(Reader& reader, Document& doc) {
     trim(value);
 
     if (!name.empty() && name[0] == '!') {
-        doc.remove_attr(name.substr(1));
+        const auto key = name.substr(1);
+        doc.remove_attr(key);
+        if (doc.sourcemap()) { doc.attribute_lines_.erase(key); }
     } else {
         doc.set_attr(name, value);
+        if (first) {
+            doc.attribute_lines_.insert_or_assign(name, first);
+        } else if (doc.sourcemap()) {
+            // An included or expanded definition shadows any previous local one.
+            doc.attribute_lines_.erase(name);
+        }
     }
     return true;
 }
@@ -990,9 +1028,12 @@ bool Parser::parse_attribute_entry(const std::string& line, Document& doc) {
     auto& [name, value] = *result;
     if (!name.empty() && name[0] == '!') {
         // Unset: :!name:
-        doc.remove_attr(name.substr(1));
+        const auto key = name.substr(1);
+        doc.remove_attr(key);
+        if (doc.sourcemap()) { doc.attribute_lines_.erase(key); }
     } else {
         doc.set_attr(name, value);
+        if (doc.sourcemap()) { doc.attribute_lines_.erase(name); }
     }
     return true;
 }
@@ -1126,18 +1167,42 @@ void Parser::parse_blocks_until(Reader& reader, Block& parent,
         reader.skip_blank_lines();
         if (!reader.has_more_lines()) { break; }
         auto peeked = reader.peek_line();
-        if (peeked && std::string{*peeked} == terminator) {
+        if (peeked && *peeked == terminator) {
             reader.skip_line();  // consume the closing delimiter
             return;
         }
-        parse_next_block(reader, parent);
+        parse_next_block(reader, parent, terminator);
     }
     // EOF before finding terminator – treat as unclosed block (Ruby does the same)
-    std::cerr << "asciiquack: WARNING: unclosed block: expected '" << terminator
-              << "' before end of document\n";
+    warn_unclosed(parent.document(), terminator);
 }
 
-bool Parser::parse_next_block(Reader& reader, Block& parent) {
+bool Parser::parse_comment(Reader& reader, Document* doc) {
+    auto line = reader.peek_line();
+    if (!line) { return false; }
+    const int first = mapped_line(reader, doc);
+    if (is_line_comment(*line)) {
+        reader.skip_line();
+    } else if (is_comment_delimiter(*line)) {
+        const std::string delimiter(*line);
+        reader.skip_line();
+        bool closed = false;
+        while (auto next = reader.peek_line()) {
+            closed = *next == delimiter;
+            reader.skip_line();
+            if (closed) { break; }
+        }
+        if (!closed && doc && doc->sourcemap()) { warn_unclosed(doc, delimiter); }
+    } else {
+        return false;
+    }
+    if (first && reader.last_source_line() >= first) {
+        doc->comments_.push_back({first, reader.last_source_line()});
+    }
+    return true;
+}
+
+bool Parser::parse_next_block(Reader& reader, Block& parent, std::string_view terminator) {
     reader.skip_blank_lines();
     if (!reader.has_more_lines()) { return false; }
 
@@ -1152,21 +1217,24 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
 
     auto peeked = reader.peek_line();
     if (!peeked) { return false; }
+    if (*peeked == terminator) { return false; }
+    Document* doc = parser_document(parent);
+    if (parse_comment(reader, doc)) { return true; }
+    const int first = mapped_line(reader, doc);
+    auto append = [&](BlockPtr block) {
+        block->set_source_range(first, reader.last_source_line());
+        parent.append(std::move(block));
+    };
     std::string line{*peeked};
 
     // ── Attribute entry ────────────────────────────────────────────────────────
-    {
-        Document* doc = parent.document();
-        if (doc && parse_attribute_entry(reader, *doc)) {
-            return true;
-        }
-    }
+    if (doc && parse_attribute_entry(reader, *doc)) { return true; }
 
     // ── Conditional preprocessing (ifdef:: / ifndef:: / ifeval::) ──────────────
     if (line.size() >= 7 && (line.substr(0, 7) == "ifdef::" ||
                               line.substr(0, 8) == "ifndef::")) {
         reader.skip_line();
-        handle_conditional(line, reader, parent.document());
+        handle_conditional(line, reader, doc);
         return true;
     }
     if (line.size() >= 7 && line.substr(0, 7) == "endif::") {
@@ -1178,7 +1246,6 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
         std::string expr = line.substr(9);
         if (!expr.empty() && expr.back() == ']') { expr.pop_back(); }
         reader.skip_line();
-        const Document* doc = parent.document();
         if (!doc || !evaluate_ifeval(expr, *doc)) {
             skip_conditional_block(reader);
         }
@@ -1188,21 +1255,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
     // ── include:: directive ────────────────────────────────────────────────────
     if (line.size() > 9 && line.substr(0, 9) == "include::") {
         reader.skip_line();
-        Document* doc_mut = parent.document();
-        if (doc_mut) { handle_include(line, reader, *doc_mut); }
-        return true;
-    }
-
-    // ── Comment block ─────────────────────────────────────────────────────────
-    if (line == "////") {
-        reader.skip_line();
-        (void)reader.read_lines_until("////");  // consume until closing ////
-        return true;
-    }
-
-    // ── Comment line ──────────────────────────────────────────────────────────
-    if (is_line_comment(line)) {
-        reader.skip_line();
+        if (doc) { handle_include(line, reader, *doc); }
         return true;
     }
 
@@ -1221,7 +1274,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
     if (is_thematic_break(line)) {
         reader.skip_line();
         auto block = std::make_shared<Block>(BlockContext::ThematicBreak, &parent, ContentModel::Empty);
-        parent.append(block);
+        append(std::move(block));
         return true;
     }
 
@@ -1229,7 +1282,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
     if (is_page_break(line)) {
         reader.skip_line();
         auto block = std::make_shared<Block>(BlockContext::PageBreak, &parent, ContentModel::Empty);
-        parent.append(block);
+        append(std::move(block));
         return true;
     }
 
@@ -1248,11 +1301,11 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
             block->set_source(title);
             block->set_attr("level", std::to_string(lv));
             apply_block_attributes(*block, pending_attrs, pending_title, pending_id);
-            parent.append(block);
+            append(std::move(block));
             return true;
         }
 
-        auto sect = parse_section(reader, parent, line, pending_attrs);
+        auto sect = parse_section(reader, parent, line, pending_attrs, terminator);
         if (sect) {
             apply_block_attributes(*sect, pending_attrs, pending_title, pending_id);
             parent.append(sect);
@@ -1273,7 +1326,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
         switch (di->context) {
             case BlockContext::Listing: {
                 auto b = std::make_shared<Block>(BlockContext::Listing, &parent, ContentModel::Verbatim);
-                b->set_lines(reader.read_lines_until(line));
+                b->set_lines(read_delimited_lines(reader, doc, line));
                 // Rebuild source from lines
                 std::string src;
                 for (auto& l : b->lines()) { src += l; src += '\n'; }
@@ -1284,7 +1337,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
             }
             case BlockContext::Literal: {
                 auto b = std::make_shared<Block>(BlockContext::Literal, &parent, ContentModel::Verbatim);
-                b->set_lines(reader.read_lines_until(line));
+                b->set_lines(read_delimited_lines(reader, doc, line));
                 std::string src;
                 for (auto& l : b->lines()) { src += l; src += '\n'; }
                 if (!src.empty() && src.back() == '\n') { src.pop_back(); }
@@ -1310,7 +1363,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
                     &parent, ContentModel::Compound);
                 // For verse, the content is verbatim
                 if (b->context() == BlockContext::Verse) {
-                    b->set_lines(reader.read_lines_until(line));
+                    b->set_lines(read_delimited_lines(reader, doc, line));
                     std::string src;
                     for (auto& l : b->lines()) { src += l; src += '\n'; }
                     if (!src.empty() && src.back() == '\n') { src.pop_back(); }
@@ -1329,7 +1382,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
             }
             case BlockContext::Pass: {
                 auto b = std::make_shared<Block>(BlockContext::Pass, &parent, ContentModel::Raw);
-                b->set_lines(reader.read_lines_until(line));
+                b->set_lines(read_delimited_lines(reader, doc, line));
                 std::string src;
                 for (auto& l : b->lines()) { src += l; src += '\n'; }
                 if (!src.empty() && src.back() == '\n') { src.pop_back(); }
@@ -1349,7 +1402,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
 
         if (block) {
             apply_block_attributes(*block, pending_attrs, pending_title, pending_id);
-            parent.append(block);
+            append(std::move(block));
         }
         return true;
     }
@@ -1359,7 +1412,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
         auto tbl = parse_table(reader, parent, pending_attrs);
         if (tbl) {
             apply_block_attributes(*tbl, pending_attrs, pending_title, pending_id);
-            parent.append(tbl);
+            append(std::move(tbl));
         }
         return true;
     }
@@ -1372,7 +1425,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
         block->set_attr("alt",    img->alt);
         for (auto& [k, v] : img->attrs) { block->set_attr(k, v); }
         apply_block_attributes(*block, pending_attrs, pending_title, pending_id);
-        parent.append(block);
+        append(std::move(block));
         return true;
     }
 
@@ -1383,7 +1436,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
         block->set_attr("target", mm->target);
         for (auto& [k, v] : mm->attrs) { block->set_attr(k, v); }
         apply_block_attributes(*block, pending_attrs, pending_title, pending_id);
-        parent.append(block);
+        append(std::move(block));
         return true;
     }
 
@@ -1410,74 +1463,37 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
     // (non-blank, non-delimiter, not a section title, not a list item) and the
     // NEXT non-blank line is a dlist item, treat the accumulated lines as extra
     // terms and synthesize them onto the dlist item's term.
-    {
-        // Collect candidate extra-term lines from the reader (we'll push them
-        // back if this isn't actually a multi-term dlist situation).
-        std::vector<std::string> extra_terms;
-        bool is_multi_term = false;
-        std::string dlist_line;
+    // Look ahead without consuming and reconstructing the source lines:
+    // push-back would discard their physical origin, particularly at includes.
+    for (std::size_t offset = 1; ; ++offset) {
+        auto next = reader.peek_line(offset);
+        if (!next || is_blank(*next) || classify_delimiter(*next) || *next == "+" ||
+            is_preprocessor_line(*next)) { break; }
+        std::string candidate(*next);
+        if (section_level(candidate) >= 0 || match_block_image(candidate)) { break; }
+        auto match = match_list_item(candidate);
+        if (!match) { continue; }
+        if (match->type != ListType::Description) { break; }
 
-        // Consume the current line as a candidate extra term
-        if (!is_blank(line) && !classify_delimiter(line) && section_level(line) < 0 &&
-            line != "+" && !match_block_image(line)) {
-            reader.skip_line();  // consume 'line'
-            extra_terms.push_back(line);
-
-            // Peek ahead: collect more non-blank lines until we hit a blank,
-            // delimiter, section, or list item
-            while (reader.has_more_lines()) {
-                auto np = reader.peek_line();
-                if (!np) { break; }
-                std::string nl{*np};
-                if (is_blank(nl) || classify_delimiter(nl) || section_level(nl) >= 0 ||
-                    nl == "+" || match_block_image(nl)) { break; }
-                // If this line IS a dlist item, we found the real term::
-                if (auto nm = match_list_item(nl);
-                    nm && nm->type == ListType::Description) {
-                    dlist_line = nl;
-                    is_multi_term = true;
-                    // Don't consume the dlist line — parse_list() will skip it
-                    // internally (it expects the first_line to still be in the
-                    // reader so it can consume it via reader.skip_line()).
-                    break;
-                }
-                // If it's a non-dlist list item, stop - not a multi-term dlist
-                if (match_list_item(nl)) { break; }
-                reader.skip_line();
-                extra_terms.push_back(nl);
-            }
-
-            if (is_multi_term) {
-                // Parse the actual dlist item from the dlist_line as normal,
-                // then prepend the extra terms to the resulting item's term.
-                auto lst = parse_list(reader, parent, ListType::Description,
-                                      dlist_line, pending_attrs);
-                if (lst && !lst->items().empty()) {
-                    auto& first_item = lst->items().front();
-                    // Prepend extra terms (joined with spaces) to the existing term
-                    std::string extra_prefix;
-                    for (const auto& et : extra_terms) {
-                        if (!extra_prefix.empty()) { extra_prefix += ' '; }
-                        extra_prefix += et;
-                    }
-                    if (!extra_prefix.empty()) {
-                        std::string combined = extra_prefix;
-                        if (!first_item->term().empty()) {
-                            combined += ' ';
-                            combined += first_item->term();
-                        }
-                        first_item->set_term(combined);
-                    }
-                    apply_block_attributes(*lst, pending_attrs, pending_title, pending_id);
-                    parent.append(lst);
-                }
-                return true;
-            } else {
-                // Not a multi-term dlist – push the consumed lines back and fall
-                // through to paragraph parsing below.
-                reader.unshift_lines(extra_terms);
-            }
+        std::string prefix;
+        for (std::size_t i = 0; i < offset; ++i) {
+            if (i) { prefix += ' '; }
+            prefix += *reader.peek_line();
+            reader.skip_line();
         }
+        auto lst = parse_list(reader, parent, ListType::Description, candidate, pending_attrs);
+        if (lst && !lst->items().empty()) {
+            auto& item = lst->items().front();
+            if (!item->term().empty()) {
+                prefix += ' ';
+                prefix += item->term();
+            }
+            item->set_term(std::move(prefix));
+            item->set_source_range(first, item->source_range().last);
+            apply_block_attributes(*lst, pending_attrs, pending_title, pending_id);
+            append(std::move(lst));
+        }
+        return true;
     }
 
     // ── Paragraph (including admonition paragraph) ─────────────────────────────
@@ -1505,7 +1521,7 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
                 block->set_attr("caption", lbl);
             }
             apply_block_attributes(*block, pending_attrs, pending_title, pending_id);
-            parent.append(block);
+            append(std::move(block));
         }
     }
     return true;
@@ -1518,8 +1534,11 @@ bool Parser::parse_next_block(Reader& reader, Block& parent) {
 std::shared_ptr<Section> Parser::parse_section(
         Reader& reader, Block& parent,
         const std::string& title_line,
-        std::unordered_map<std::string, std::string>& pending_attrs)
+        std::unordered_map<std::string, std::string>& pending_attrs,
+        std::string_view terminator)
 {
+    Document* doc = parent.document();
+    const int first = mapped_line(reader, doc);
     reader.skip_line();  // consume the title line
 
     int level = section_level(title_line);
@@ -1530,16 +1549,13 @@ std::shared_ptr<Section> Parser::parse_section(
     sect->set_title(title);
 
     // Generate an id from the title
-    const Document* doc = sect->document();
     std::string id_prefix = doc ? doc->attr("idprefix", "_") : "_";
     std::string id_sep    = doc ? doc->attr("idseparator", "_") : "_";
     sect->set_id(generate_id(title, id_prefix, id_sep));
 
     // Register in catalogue
     if (doc) {
-        // doc is const, but we cast: the document owns the catalogue and this
-        // is a legitimate mutation during parsing.
-        const_cast<Document*>(doc)->register_ref(sect->id(), title);  // NOLINT
+        doc->register_ref(sect->id(), title);
     }
 
     // ── Section numbering (P1 #4) ─────────────────────────────────────────────
@@ -1550,9 +1566,8 @@ std::shared_ptr<Section> Parser::parse_section(
             catch (...) {}
         }
         if (level <= secnumlevel) {
-            Document* doc_mut = const_cast<Document*>(doc);  // NOLINT
-            doc_mut->reset_secnums_below(level);
-            int num = doc_mut->increment_secnum(level);
+            doc->reset_secnums_below(level);
+            int num = doc->increment_secnum(level);
             sect->set_numbered(true);
             sect->set_number(num);
 
@@ -1560,7 +1575,7 @@ std::shared_ptr<Section> Parser::parse_section(
             std::string numstr;
             for (int l = 1; l <= level; ++l) {
                 if (!numstr.empty()) { numstr += '.'; }
-                numstr += std::to_string(doc_mut->secnum_at(l));
+                numstr += std::to_string(doc->secnum_at(l));
             }
             numstr += '.';
             sect->set_sectnum_string(numstr);
@@ -1574,7 +1589,7 @@ std::shared_ptr<Section> Parser::parse_section(
         entry.title   = title;
         entry.level   = level;
         entry.sectnum = sect->sectnum_string();
-        const_cast<Document*>(doc)->add_toc_entry(std::move(entry));  // NOLINT
+        doc->add_toc_entry(std::move(entry));
     }
 
     // Determine the expected child section level
@@ -1583,10 +1598,10 @@ std::shared_ptr<Section> Parser::parse_section(
     // Consume blocks up to the next section at the same or higher level
     while (reader.has_more_lines()) {
         auto peeked = reader.peek_line();
-        if (!peeked) { break; }
+        if (!peeked || (!terminator.empty() && *peeked == terminator)) { break; }
         std::string next_line{*peeked};
 
-        if (is_blank(next_line)) { reader.skip_line(); continue; }
+        if (is_blank(next_line)) { reader.skip_blank_lines(); continue; }
 
         int next_level = section_level(next_line);
         if (next_level >= 0 && next_level <= level) {
@@ -1596,12 +1611,12 @@ std::shared_ptr<Section> Parser::parse_section(
         if (next_level == child_level || next_level > child_level) {
             // Nested section: if deeper than the expected child level, warn.
             if (next_level > child_level) {
-                std::cerr << "asciiquack: WARNING: section nesting skips a level"
-                             " (level " << next_level << " inside level " << level
-                          << "); treating as level " << child_level << " child\n";
+                report_warning("section nesting skips a level (level " + std::to_string(next_level) +
+                               " inside level " + std::to_string(level) + "); treating as level " +
+                               std::to_string(child_level) + " child", doc ? doc->diagnostic_sink() : nullptr);
             }
             std::unordered_map<std::string, std::string> sub_attrs;
-            auto sub = parse_section(reader, *sect, next_line, sub_attrs);
+            auto sub = parse_section(reader, *sect, next_line, sub_attrs, terminator);
             if (sub) { sect->append(sub); }
         } else {
             // Before calling parse_next_block, look ahead past any block-attribute /
@@ -1616,18 +1631,17 @@ std::shared_ptr<Section> Parser::parse_section(
             // section as a child.
             {
                 bool peer_ahead = false;
-                auto ahead = reader.peek_lines(64);
-                for (std::string_view sv : ahead) {
-                    std::string ln{sv};
-                    if (is_blank(ln)) { continue; }
-                    if (is_block_attribute_line(ln) || is_block_title_line(ln)) { continue; }
-                    int ahead_lv = section_level(ln);
+                for (std::size_t offset = 0; ; ++offset) {
+                    auto sv = reader.peek_line(offset);
+                    if (!sv) { break; }
+                    if (is_blank(*sv) || is_block_attribute_line(*sv) || is_block_title_line(*sv)) { continue; }
+                    int ahead_lv = section_level(std::string(*sv));
                     if (ahead_lv >= 0 && ahead_lv <= level) { peer_ahead = true; }
                     break;
                 }
                 if (peer_ahead) { break; }
             }
-            parse_next_block(reader, *sect);
+            parse_next_block(reader, *sect, terminator);
         }
     }
 
@@ -1651,7 +1665,7 @@ std::shared_ptr<Section> Parser::parse_section(
         }
     }
 
-    (void)pending_attrs;  // will be applied by caller
+    sect->set_source_range(first, reader.last_source_line());
     return sect;
 }
 
@@ -1673,7 +1687,7 @@ BlockPtr Parser::parse_paragraph(
         std::string line{*peeked};
 
         if (is_blank(line)) { break; }
-        if (is_line_comment(line)) { reader.skip_line(); break; }
+        if (is_preprocessor_line(line)) { break; }
         if (section_level(line) >= 0) { break; }
         if (classify_delimiter(line)) { break; }
         // A standalone '+' on its own line is an AsciiDoc list-continuation
@@ -1682,7 +1696,7 @@ BlockPtr Parser::parse_paragraph(
         if (line == "+") { break; }
         if (match_block_image(line))  { break; }
         if (match_list_item(line))    { break; }
-        if (line.rfind("|===", 0) == 0) { break; }
+        if (line.rfind("|===", 0) == 0 || line.rfind(",===", 0) == 0) { break; }
 
         reader.skip_line();
         lines.push_back(std::move(line));
@@ -1784,6 +1798,8 @@ std::shared_ptr<List> Parser::parse_list(
         ListType list_type, const std::string& first_line,
         std::unordered_map<std::string, std::string>& pending_attrs)
 {
+    auto* doc = parser_document(parent);
+    const int first = mapped_line(reader, doc);
     auto list = std::make_shared<List>(list_type, &parent);
 
     // ── Apply ordered-list style from block attribute ─────────────────────────
@@ -1815,8 +1831,11 @@ std::shared_ptr<List> Parser::parse_list(
     // same-level item).  After the first line, a '+' on its own line
     // introduces compound block content that is parsed into the item.
     auto collect_item = [&](const std::string& text_line) -> std::shared_ptr<ListItem> {
+        const int item_first = mapped_line(reader, doc);
+        reader.skip_line();
         auto item = std::make_shared<ListItem>(list.get());
         item->set_marker(root_marker);
+        item->set_source_range(item_first, item_first);
 
         // Source starts with the rest of the first line
         auto lm = match_list_item(text_line);
@@ -1849,7 +1868,7 @@ std::shared_ptr<List> Parser::parse_list(
             if (!peeked) { break; }
             std::string nxt{*peeked};
 
-            if (is_blank(nxt)) { break; }
+            if (is_blank(nxt) || is_preprocessor_line(nxt) || section_level(nxt) >= 0) { break; }
 
             // Sibling list item at the same level
             if (auto nm = match_list_item(nxt)) {
@@ -1913,6 +1932,7 @@ std::shared_ptr<List> Parser::parse_list(
                         if (!src.empty()) {
                             item->set_source(src);
                             src.clear();
+                            source_set = true;
                         }
                         std::unordered_map<std::string, std::string> sub_attrs;
                         auto sub_list = parse_list(reader, *item,
@@ -1943,44 +1963,6 @@ std::shared_ptr<List> Parser::parse_list(
                     if (!src.empty()) {
                         item->set_source(src);
                         src.clear();
-                    }
-                    parse_next_block(reader, *item);
-                    reader.skip_blank_lines();
-                    continue;
-                }
-            }
-
-            // A DIFFERENT-TYPE list item (e.g. an ordered list inside a dlist
-            // body) is attached to this item as an implicit continuation block,
-            // without requiring an explicit '+' marker.
-            if (auto nm = match_list_item(nxt)) {
-                if (nm->type == list_type) {
-                    int root_level = list_marker_level(list_type, root_marker);
-                    int next_level = list_marker_level(list_type, nm->marker);
-                    if (next_level > root_level) {
-                        // Set source so far before parsing the sub-list
-                        if (!src.empty()) {
-                            item->set_source(src);
-                            src.clear();
-                            source_set = true;
-                        }
-                        std::unordered_map<std::string, std::string> sub_attrs;
-                        auto sub_list = parse_list(reader, *item,
-                                                   list_type, nxt, sub_attrs);
-                        if (sub_list) { item->append(sub_list); }
-                        continue;
-                    } else if (next_level < root_level) {
-                        // Shallower item – return to parent
-                        break;
-                    }
-                    // Same level handled above (root_marker check)
-                } else {
-                    // Different-type list (e.g. ordered list immediately after
-                    // a dlist body, without an explicit '+').  Attach it as an
-                    // implicit continuation block of this item.
-                    if (!src.empty()) {
-                        item->set_source(src);
-                        src.clear();
                         source_set = true;
                     }
                     parse_next_block(reader, *item);
@@ -1990,8 +1972,9 @@ std::shared_ptr<List> Parser::parse_list(
             }
 
             // Otherwise it's simple text continuation
+            const int text_first = mapped_line(reader, doc);
             reader.skip_line();
-            if (source_set) {
+            if (source_set || item->has_blocks()) {
                 // Source was already committed; add subsequent text as a child Para
                 auto child = std::make_shared<Block>(
                     BlockContext::Paragraph, item.get(), ContentModel::Simple);
@@ -2002,16 +1985,19 @@ std::shared_ptr<List> Parser::parse_list(
                     if (!np) { break; }
                     std::string nl{*np};
                     if (is_blank(nl) || nl == "+" || classify_delimiter(nl).has_value() ||
+                        is_preprocessor_line(nl) || section_level(nl) >= 0 ||
                         match_list_item(nl)) {
                         break;
                     }
                     reader.skip_line();
                     child->set_source(child->source() + ' ' + nl);
                 }
+                child->set_source_range(text_first, reader.last_source_line());
                 item->append(child);
             } else {
                 if (!src.empty()) { src += ' '; }
                 src += nxt;
+                item->set_source_range(item_first, reader.last_source_line());
             }
         }
 
@@ -2022,7 +2008,6 @@ std::shared_ptr<List> Parser::parse_list(
     };
 
     // Process the first item (already peeked, now consume)
-    reader.skip_line();
     auto first_item = collect_item(first_line);
     if (first_item) { list->add_item(first_item); }
 
@@ -2057,11 +2042,11 @@ std::shared_ptr<List> Parser::parse_list(
             break;
         }
 
-        reader.skip_line();
         auto item = collect_item(line);
         if (item) { list->add_item(item); }
     }
 
+    list->set_source_range(first, reader.last_source_line());
     return list;
 }
 
@@ -2232,6 +2217,8 @@ std::shared_ptr<Table> Parser::parse_table(
         std::unordered_map<std::string, std::string>& pending_attrs)
 {
     // Consume the opening |=== line
+    Document* doc = parent.document();
+    const int first = mapped_line(reader, doc);
     auto opener = reader.read_line();
     if (!opener) { return nullptr; }
 
@@ -2338,20 +2325,19 @@ std::shared_ptr<Table> Parser::parse_table(
                 }
             }
 
+            // A short input such as [cols="2147483647*"] must not expand to
+            // an unbounded number of heap-allocated column descriptions.
+            constexpr std::size_t max_columns = 4096;
+            if (static_cast<std::size_t>(repeat) > max_columns - tbl->column_specs().size()) {
+                throw std::length_error("table column limit exceeded");
+            }
             for (int r = 0; r < repeat; ++r) {
                 tbl->add_column_spec(spec);
             }
         }
     }
 
-    // Read rows until |===
-    std::vector<std::string> raw_lines;
-    while (reader.has_more_lines()) {
-        auto ln = reader.read_line();
-        if (!ln) { break; }
-        if (*ln == "|===" || *ln == ",===") { break; }
-        raw_lines.push_back(*ln);
-    }
+    auto raw_lines = read_delimited_lines(reader, doc, *opener);
 
     // Auto-detect implicit header: a blank line immediately following the first
     // group of row lines signals that those rows are the header, matching the
@@ -2373,7 +2359,7 @@ std::shared_ptr<Table> Parser::parse_table(
     // If a [cols] attribute provided the column specs we already know ncols.
     // Otherwise infer from the first row that has content, counting the logical
     // column width (accounting for any colspan cell specs).
-    int ncols = static_cast<int>(tbl->column_specs().size());
+    std::size_t ncols = tbl->column_specs().size();
     if (ncols == 0) {
         for (const auto& ln : raw_lines) {
             if (is_blank(ln) || !is_table_cell_line(ln)) { continue; }
@@ -2412,7 +2398,7 @@ std::shared_ptr<Table> Parser::parse_table(
     //   https://github.com/asciidoctor/asciidoctor (lib/asciidoctor/converter/*)
     std::vector<std::shared_ptr<TableCell>> pending;
     bool in_header_group = has_header;
-    int pending_cols = 0;  // logical column count including colspans
+    std::size_t pending_cols = 0;  // logical column count including colspans
 
     auto commit_row = [&]() {
         if (pending.empty()) { return; }
@@ -2427,7 +2413,11 @@ std::shared_ptr<Table> Parser::parse_table(
         }
     };
 
+    // Raw table input is consumed without directive expansion, one physical
+    // line at a time. A non-primary opener leaves all cells unmapped.
+    int row_number = first;
     for (const auto& row_line : raw_lines) {
+        if (row_number) { ++row_number; }
         if (is_blank(row_line)) {
             if (pending.empty()) {
                 // Blank line between complete rows: end the header group.
@@ -2448,6 +2438,7 @@ std::shared_ptr<Table> Parser::parse_table(
                 trim(cont);
                 src += cont;
                 last->set_source(src);
+                last->set_source_range(last->source_range().first, row_number);
             }
             continue;
         }
@@ -2468,6 +2459,7 @@ std::shared_ptr<Table> Parser::parse_table(
             trim(cell_text);
 
             auto cell = std::make_shared<TableCell>();
+            cell->set_source_range(row_number, row_number);
             cell->set_source(cell_text);
             cell->set_colspan(b.colspan);
             cell->set_rowspan(b.rowspan);

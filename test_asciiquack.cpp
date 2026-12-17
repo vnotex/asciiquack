@@ -181,6 +181,213 @@ static void test_reader_skip_blank() {
     end_test();
 }
 
+static void expect_range(const asciiquack::Block& block, int first, int last) {
+    EXPECT_EQ(block.source_range().first, first);
+    EXPECT_EQ(block.source_range().last, last);
+}
+
+static void test_source_map() {
+    begin_test("parser: physical title, section, paragraph, comment and nested block ranges");
+    using namespace asciiquack;
+    const std::string src =
+        "\r\n// lead\r\n= Notebook\r\n"
+        ":name: part \\\r\ntwo\r\n\r\n"
+        "[[intro]]\r\n== Intro\r\n\r\n"
+        "Paragraph.\r\nContinuation.\r\n// comment\r\n\r\n"
+        ".Details\r\n[NOTE]\r\n====\r\nInside.\r\n\r\n"
+        "[source,cpp]\r\n-----\r\n// not a comment\r\n-----\r\n====\r\n\r\n"
+        "=== Nested\r\n/////\r\n== Hidden\r\n////\r\n/////\r\n\r\n"
+        "[[peer]]\r\n== Peer\r\n\r\nimage::photo.jpg[]";
+    ParseOptions opts;
+    opts.sourcemap = true;
+    const auto doc = Parser::parse_string(src, opts);
+    const auto plain = Parser::parse_string(src);
+    EXPECT_EQ(convert_to_html5(*doc), convert_to_html5(*plain));
+    EXPECT_NOT_CONTAINS(convert_to_html5(*doc), "Hidden");
+    expect_range(*plain, 0, 0);
+    EXPECT(plain->comments().empty());
+    EXPECT(plain->attribute_lines().empty());
+    EXPECT(doc->diagnostics().empty());
+    expect_range(*doc, 3, 3);
+    EXPECT_EQ(doc->comments().size(), 3u);
+    if (doc->comments().size() == 3) {
+        EXPECT_EQ(doc->comments()[0].first, 2);
+        EXPECT_EQ(doc->comments()[1].first, 12);
+        EXPECT_EQ(doc->comments()[1].last, 12);
+        EXPECT_EQ(doc->comments()[2].first, 26);
+        EXPECT_EQ(doc->comments()[2].last, 29);
+    }
+    EXPECT_EQ(doc->attribute_lines().size(), 1u);
+    EXPECT(doc->attribute_lines().count("name") && doc->attribute_lines().at("name") == 4);
+    EXPECT_EQ(doc->blocks().size(), 2u);
+    if (doc->blocks().size() == 2) {
+        const auto& intro = *doc->blocks()[0];
+        const auto& peer = *doc->blocks()[1];
+        expect_range(intro, 8, 29);
+        expect_range(peer, 32, 34);
+        EXPECT_EQ(peer.blocks().size(), 1u);
+        if (peer.has_blocks()) { expect_range(*peer.blocks()[0], 34, 34); }
+        EXPECT_EQ(intro.blocks().size(), 3u);
+        if (intro.blocks().size() == 3) {
+            expect_range(*intro.blocks()[0], 10, 11);
+            const auto& note = *intro.blocks()[1];
+            expect_range(note, 16, 23);
+            EXPECT_EQ(note.blocks().size(), 2u);
+            if (note.blocks().size() == 2) {
+                expect_range(*note.blocks()[0], 17, 17);
+                expect_range(*note.blocks()[1], 20, 22);
+            }
+            expect_range(*intro.blocks()[2], 25, 29);
+        }
+    }
+    opts.parse_header_only = true;
+    expect_range(*Parser::parse_string("\nSetext title\n============\n", opts), 2, 2);
+    end_test();
+}
+
+static void test_source_map_lists_and_tables() {
+    begin_test("parser: list item text, continuations, sublists and table cell ranges");
+    using namespace asciiquack;
+    ParseOptions opts;
+    opts.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "* outer\ncontinued text\n** nested\n+\n[source,cpp]\n----\ncode\n----\n* next\n\n"
+        "[cols=\"2*\"]\n|===\n|A\ncontinued\n|B\n|===\n\n"
+        "first term\nsecond term:: body\n\n", opts);
+    expect_range(*doc, 0, 0);
+    EXPECT_EQ(doc->blocks().size(), 3u);
+    if (doc->blocks().size() == 3) {
+        auto list = std::dynamic_pointer_cast<List>(doc->blocks()[0]);
+        EXPECT(list && list->items().size() == 2);
+        if (list && list->items().size() == 2) {
+            expect_range(*list, 1, 9);
+            const auto& item = *list->items()[0];
+            expect_range(item, 1, 2);
+            expect_range(*list->items()[1], 9, 9);
+            EXPECT(item.has_blocks());
+            if (item.has_blocks()) {
+                auto sub = std::dynamic_pointer_cast<List>(item.blocks()[0]);
+                EXPECT(sub && sub->items().size() == 1);
+                if (sub && sub->items().size() == 1) {
+                    expect_range(*sub, 3, 8);
+                    const auto& nested = *sub->items()[0];
+                    expect_range(nested, 3, 3);
+                    EXPECT(nested.has_blocks());
+                    if (nested.has_blocks()) { expect_range(*nested.blocks()[0], 6, 8); }
+                }
+            }
+        }
+        auto table = std::dynamic_pointer_cast<Table>(doc->blocks()[1]);
+        EXPECT(table && table->body_rows().size() == 1);
+        if (table && table->body_rows().size() == 1) {
+            expect_range(*table, 12, 16);
+            const auto& cells = table->body_rows()[0].cells();
+            EXPECT_EQ(cells.size(), 2u);
+            if (cells.size() == 2) {
+                expect_range(*cells[0], 13, 14);
+                expect_range(*cells[1], 15, 15);
+            }
+        }
+        auto terms = std::dynamic_pointer_cast<List>(doc->blocks()[2]);
+        EXPECT(terms && terms->items().size() == 1);
+        if (terms && terms->items().size() == 1) {
+            expect_range(*terms, 18, 19);
+            expect_range(*terms->items()[0], 18, 19);
+        }
+    }
+    end_test();
+}
+
+static void test_source_map_attributes() {
+    begin_test("parser: active attributes, discarded conditionals and generated input");
+    using namespace asciiquack;
+    ParseOptions opts;
+    opts.sourcemap = true;
+    opts.attributes["preset"] = "yes";
+    const auto doc = Parser::parse_string(
+        ":first: one\n:second: two\n:!second:\nifdef::missing[]\n:first: hidden\n"
+        "// hidden\nendif::[]\nifdef::preset[]\n:first: replaced\nendif::[]\n\n"
+        "ifdef::preset[Generated.]\n\nLocal paragraph.\n", opts);
+    EXPECT_EQ(doc->attribute_lines().size(), 1u);
+    EXPECT(doc->attribute_lines().count("first") && doc->attribute_lines().at("first") == 9);
+    EXPECT(doc->comments().empty());
+    EXPECT_EQ(doc->blocks().size(), 2u);
+    if (doc->blocks().size() == 2) {
+        expect_range(*doc->blocks()[0], 0, 0);
+        expect_range(*doc->blocks()[1], 14, 14);
+    }
+    end_test();
+}
+
+static void test_source_map_diagnostics() {
+    begin_test("parser: local warnings and unterminated blocks");
+    using namespace asciiquack;
+    ParseOptions opts;
+    opts.sourcemap = true;
+    std::ostringstream errors;
+    auto* saved = std::cerr.rdbuf(errors.rdbuf());
+    const auto doc = Parser::parse_string(
+        ":attribute-missing: warn\nifeval::[\"{missing}\" == \"\"]\nignored\nendif::[]\n"
+        "== Section\n==== Skipped\n{absent}\n\n----\nverbatim", opts);
+    const auto out = convert_to_html5(*doc);
+    std::cerr.rdbuf(saved);
+    EXPECT(errors.str().empty());
+    EXPECT_CONTAINS(out, "{absent}");
+    EXPECT_EQ(doc->diagnostics().size(), 3u);
+    if (doc->diagnostics().size() == 3) {
+        EXPECT_CONTAINS(doc->diagnostics()[0], "missing attribute");
+        EXPECT_CONTAINS(doc->diagnostics()[1], "nesting");
+        EXPECT_CONTAINS(doc->diagnostics()[2], "unclosed");
+    }
+    const auto open = Parser::parse_string("====\n\nInside.\n", opts);
+    EXPECT_EQ(open->diagnostics().size(), 1u);
+    EXPECT(open->has_blocks());
+    if (open->has_blocks()) { expect_range(*open->blocks()[0], 1, 3); }
+    const auto closed = Parser::parse_string("====\n== Inner\nText.\n====\nOutside.\n", opts);
+    EXPECT(closed->diagnostics().empty());
+    EXPECT_EQ(closed->blocks().size(), 2u);
+    if (closed->blocks().size() == 2) {
+        expect_range(*closed->blocks()[0], 1, 4);
+        expect_range(*closed->blocks()[1], 5, 5);
+    }
+    end_test();
+}
+
+static void test_source_map_boundaries() {
+    begin_test("parser: adjacent directives, blank header separator and empty examples");
+    using namespace asciiquack;
+    ParseOptions opts;
+    opts.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "= Title\n\nPlain text\nifdef::missing[]\nifeval::[1 == 1]\nendif::[]\n"
+        ":hidden: wrong\nendif::[]\n== Heading\nifdef::backend[Generated.]", opts);
+    EXPECT(doc->attribute_lines().empty());
+    EXPECT_EQ(doc->blocks().size(), 2u);
+    if (doc->blocks().size() == 2) {
+        expect_range(*doc->blocks()[0], 3, 3);
+        expect_range(*doc->blocks()[1], 9, 10);
+    }
+    const auto example = Parser::parse_string("====\n====", opts);
+    expect_range(*example, 0, 0);
+    EXPECT_EQ(example->blocks().size(), 1u);
+    if (example->has_blocks()) { expect_range(*example->blocks()[0], 1, 2); }
+    end_test();
+}
+
+static void test_parser_expansion_limits() {
+    begin_test("parser: limit column expansion and recursive blocks");
+    using namespace asciiquack;
+    std::string nested;
+    for (int i = 0; i < 100; ++i) { nested += (i % 2 ? "****\n" : "====\n"); }
+    for (const auto& source : {std::string("[cols=\"2147483647*\"]\n|===\n|A\n|==="), nested}) {
+        bool limited = false;
+        try { (void)Parser::parse_string(source); }
+        catch (const std::length_error&) { limited = true; }
+        EXPECT(limited);
+    }
+    end_test();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Substitutors tests
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1460,6 +1667,15 @@ static void test_include_directive() {
     EXPECT_CONTAINS(out, "Before.");
     EXPECT_CONTAINS(out, "Included paragraph.");
     EXPECT_CONTAINS(out, "After.");
+
+    opts.sourcemap = true;
+    auto mapped = asciiquack::Parser::parse_string(src, opts);
+    EXPECT_EQ(mapped->blocks().size(), 3u);
+    if (mapped->blocks().size() == 3) {
+        expect_range(*mapped->blocks()[0], 1, 1);
+        expect_range(*mapped->blocks()[1], 0, 0);
+        expect_range(*mapped->blocks()[2], 5, 5);
+    }
 
     // Clean up
     std::remove(tmp_path.c_str());
@@ -7126,6 +7342,12 @@ int main(int argc, char* argv[]) {
     test_parser_block_title();
     test_parser_thematic_break();
     test_parser_comment_line();
+    test_source_map();
+    test_source_map_lists_and_tables();
+    test_source_map_attributes();
+    test_source_map_diagnostics();
+    test_source_map_boundaries();
+    test_parser_expansion_limits();
 
     // HTML5 converter
     std::cout << "\nHTML5 converter tests:\n";

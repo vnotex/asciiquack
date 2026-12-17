@@ -39,6 +39,7 @@ struct SourceLine {
     std::string text;
     std::string file;
     int         lineno = 1;
+    bool        primary = true;  ///< false for expanded or inserted input
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -65,18 +66,28 @@ public:
 
     [[nodiscard]] Cursor cursor() const { return {source_path_, lineno_}; }
 
+    /// Physical positions do not follow the logical cursor when a directive
+    /// inserts lines. Skipped blank separators do not extend a block's range.
+    [[nodiscard]] int source_line() const noexcept {
+        return !lines_.empty() && lines_.back().primary ? lines_.back().lineno : 0;
+    }
+    [[nodiscard]] int last_source_line() const noexcept { return last_source_line_; }
+
     // ── Core operations ───────────────────────────────────────────────────────
 
     /// Return the next line without consuming it.  Returns nullopt at EOF.
-    [[nodiscard]] std::optional<std::string_view> peek_line() const noexcept {
-        if (lines_.empty()) return std::nullopt;
-        return std::string_view{lines_.back().text};
+    [[nodiscard]] std::optional<std::string_view> peek_line(std::size_t offset = 0) const noexcept {
+        if (offset >= lines_.size()) return std::nullopt;
+        return std::string_view{lines_[lines_.size() - 1 - offset].text};
     }
 
     /// Advance past the next line, discarding its content.
     /// Use this instead of read_line() when the content is not needed.
     void skip_line() noexcept {
         if (!lines_.empty()) {
+            // Generated children must not erase the enclosing block's last
+            // physical line (the directive that caused the expansion).
+            if (lines_.back().primary) { last_source_line_ = lines_.back().lineno; }
             lineno_ = lines_.back().lineno + 1;
             lines_.pop_back();
         }
@@ -85,16 +96,15 @@ public:
     /// Consume and return the next line.  Returns nullopt at EOF.
     [[nodiscard]] std::optional<std::string> read_line() {
         if (lines_.empty()) return std::nullopt;
-        SourceLine sl = std::move(lines_.back());
-        lines_.pop_back();
-        lineno_ = sl.lineno + 1;
-        return std::move(sl.text);
+        auto text = std::move(lines_.back().text);
+        skip_line();
+        return text;
     }
 
     /// Push a single line back onto the front of the stream.
     void unshift_line(std::string line) {
         int ln = (lineno_ > 1) ? (lineno_ - 1) : 1;
-        lines_.push_back(SourceLine{std::move(line), source_path_, ln});
+        lines_.push_back(SourceLine{std::move(line), source_path_, ln, false});
         if (lineno_ > 1) { --lineno_; }
     }
 
@@ -131,8 +141,7 @@ public:
             const std::string& top = lines_.back().text;
             if (top.size() >= 2 && top[0] == '/' && top[1] == '/' &&
                 (top.size() == 2 || top[2] != '/')) {
-                lineno_ = lines_.back().lineno + 1;
-                lines_.pop_back();
+                skip_line();
             } else {
                 break;
             }
@@ -143,12 +152,17 @@ public:
 
     /// Read lines until @p terminator is encountered (consuming it), or EOF.
     /// The terminator line itself is not included in the result.
-    [[nodiscard]] std::vector<std::string> read_lines_until(std::string_view terminator) {
+    [[nodiscard]] std::vector<std::string> read_lines_until(std::string_view terminator,
+                                                            bool* closed = nullptr) {
+        if (closed) { *closed = false; }
         std::vector<std::string> result;
         while (!lines_.empty()) {
             auto line = read_line();
             if (!line) { break; }
-            if (*line == terminator) { break; }
+            if (*line == terminator) {
+                if (closed) { *closed = true; }
+                break;
+            }
             result.push_back(std::move(*line));
         }
         return result;
@@ -203,6 +217,7 @@ private:
 
     std::string              source_path_;
     int                      lineno_ = 1;
+    int                      last_source_line_ = 0;
     std::vector<SourceLine>  lines_;  ///< stored in *reverse* order
 };
 

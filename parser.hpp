@@ -33,7 +33,7 @@ struct ParseOptions {
     std::string doctype         = "article";  ///< article | book | manpage | inline
     std::string backend         = "html5";
     bool        parse_header_only = false;    ///< stop after the document header
-    bool        sourcemap       = false;      ///< attach source-location info
+    bool        sourcemap       = false;      ///< map primary input and collect diagnostics instead of stderr
     std::unordered_map<std::string, std::string> attributes; ///< pre-set attrs
 };
 
@@ -87,7 +87,8 @@ public:
 
     /// Parse the next block from @p reader and append it to @p parent.
     /// Returns false if no block was produced (e.g. blank region).
-    static bool parse_next_block(Reader& reader, Block& parent);
+    static bool parse_next_block(Reader& reader, Block& parent,
+                                 std::string_view terminator = {});
 
     // ── Section title helpers ──────────────────────────────────────────────────
 
@@ -100,10 +101,12 @@ public:
 
 private:
     // ── Specialised block parsers ──────────────────────────────────────────────
+    static bool parse_comment(Reader& reader, Document* doc);
 
     static std::shared_ptr<Section> parse_section(
             Reader& reader, Block& parent, const std::string& title_line,
-            std::unordered_map<std::string, std::string>& pending_attrs);
+            std::unordered_map<std::string, std::string>& pending_attrs,
+            std::string_view terminator);
 
     static BlockPtr parse_delimited_block(
             Reader& reader, Block& parent,

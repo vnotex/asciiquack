@@ -1,9 +1,11 @@
 /// @file inline_scanner.hpp
-/// @brief Hand-written single-pass scanner for AsciiDoc inline quote markup.
+/// @brief Hand-written scanners for AsciiDoc inline quotes and source spans.
 ///
 /// This file provides @c scan_inline_quotes(), the definitive implementation
 /// of inline-quote substitution, replacing the former regex-based @c sub_quotes()
 /// that previously existed in substitutors.hpp.
+/// @c scan_inline_spans() uses the same quote boundaries on raw source, before
+/// substitutions change byte offsets, and also recognizes inline macros.
 ///
 /// == Why a hand-written scanner instead of re2c / lemon? ==
 ///
@@ -61,7 +63,7 @@
 ///     ~text~    → <sub>text</sub>    (no whitespace in content)
 ///
 /// Recursive processing: the content of all span types except `+plus+` is
-/// passed through scan_inline_quotes() so that nested inline markup is
+/// recursively scanned so that nested inline markup is
 /// rendered (e.g. `code _var_` renders italic inside the code span,
 /// matching asciidoctor's "normal" substitution group for monospace spans).
 /// Only `+plus+` (legacy monospace passthrough) is verbatim.
@@ -69,366 +71,271 @@
 #pragma once
 
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace asciiquack {
 
-/// Apply inline quote substitutions in a single linear pass.
-///
-/// Produces output bit-for-bit identical to the 13-regex chain in
-/// sub_quotes() for all well-formed AsciiDoc inline text.
-///
-/// @param text  Input string (after specialchars substitution has run).
-/// @return      New string with inline markup replaced by HTML tags.
-[[nodiscard]] inline std::string scan_inline_quotes(const std::string& text)
+enum class InlineKind { Link, Image, Xref, Attribute, Markup, Stem, Anchor };
+
+/// Half-open UTF-8 byte ranges within one physical source line. The body is
+/// the target (not the label), name, or inner markup / math expression.
+struct InlineSpan {
+    InlineKind kind;
+    std::size_t start, end, body_start, body_end;
+};
+
+namespace inline_detail {
+
+using sz = std::size_t;
+using View = std::string_view;
+
+constexpr bool alpha(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+constexpr bool alnum(char c) {
+    return alpha(c) || (c >= '0' && c <= '9');
+}
+
+constexpr bool whitespace(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+// The renderer sees the previous *output* byte, which may be the end of
+// an HTML tag. The source scanner sees the preceding source byte instead.
+inline std::optional<InlineSpan> quote_at(View text, sz i, char prev)
 {
-    using sz = std::size_t;
+    const char marker = text[i];
+    if (View("*_`+#^~").find(marker) == View::npos) return {};
 
-    const sz  n = text.size();
-    std::string out;
-    out.reserve(n + n / 4);  // 25% overhead estimate for HTML tags
-
-    // ── Character-class helpers ───────────────────────────────────────────────
-
-    // True for ASCII letter or digit.
-    auto is_alnum = [](char c) -> bool {
-        return (c >= 'a' && c <= 'z') ||
-               (c >= 'A' && c <= 'Z') ||
-               (c >= '0' && c <= '9');
-    };
-
-    // True for ASCII whitespace relevant to inline content.
-    auto is_ws = [](char c) -> bool {
-        return c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    };
-
-    // ── Opening-boundary predicates ───────────────────────────────────────────
-    //
-    // A constrained opening marker at position i is valid when the preceding
-    // character (the last byte in `out`) is NOT in the exclusion set.
-    // Using out.back() rather than text[i-1] is necessary because earlier
-    // unconstrained spans in the SAME pass may have emitted HTML tags, so the
-    // "preceding character" that the regex pipeline would see is the last byte
-    // of those tags (e.g. '>'), not the original source character.
-
-    // Last character written to out, or '\0' if out is empty.
-    auto prev_out = [&]() -> char {
-        return out.empty() ? '\0' : out.back();
-    };
-
-    // Constrained bold: exclude [*a-zA-Z0-9/:] before opening '*'.
-    // '/' and ':' are excluded to avoid false positives in URLs such as
-    // https://*host*/path  (Bug #4 fix).
-    auto ok_open_star = [&]() -> bool {
-        const char p = prev_out();
-        if (p == '\0') return true;
-        return p != '*' && !is_alnum(p) && p != '/' && p != ':';
-    };
-
-    // Constrained italic: exclude [_a-zA-Z0-9] before opening '_'.
-    auto ok_open_under = [&]() -> bool {
-        const char p = prev_out();
-        if (p == '\0') return true;
-        return p != '_' && !is_alnum(p);
-    };
-
-    // Constrained monospace: exclude [`a-zA-Z0-9] before opening '`'.
-    auto ok_open_tick = [&]() -> bool {
-        const char p = prev_out();
-        if (p == '\0') return true;
-        return p != '`' && !is_alnum(p);
-    };
-
-    // Constrained legacy mono: exclude [+a-zA-Z0-9] before opening '+'.
-    auto ok_open_plus = [&]() -> bool {
-        const char p = prev_out();
-        if (p == '\0') return true;
-        return p != '+' && !is_alnum(p);
-    };
-
-    // Constrained highlight: exclude [#a-zA-Z0-9] before opening '#'.
-    auto ok_open_hash = [&]() -> bool {
-        const char p = prev_out();
-        if (p == '\0') return true;
-        return p != '#' && !is_alnum(p);
-    };
-
-    // ── Closing-marker finders ────────────────────────────────────────────────
-
-    // Find the first occurrence of (c, c) in text[from..n-1].
-    // Returns the index of the first c, or npos.
-    auto find_double_close = [&](sz from, char c) -> sz {
-        for (sz k = from; k + 1 < n; ++k)
-            if (text[k] == c && text[k + 1] == c) return k;
-        return std::string::npos;
-    };
-
-    // Find the first valid constrained closing marker for `*`, `_`, `` ` ``,
-    // and `+`.
-    //
-    // A closing marker at position k is valid when:
-    //   1. Content text[from..k-1] is non-empty (k > from).
-    //   2. text[from]   is non-whitespace (content starts with \S).
-    //   3. text[k-1]    is non-whitespace (content ends with \S).
-    //   4. The character after the marker is neither alphanumeric nor the
-    //      marker character itself (close boundary: [^marker a-zA-Z0-9] | $).
-    //
-    // Returning the FIRST qualifying position gives non-greedy semantics,
-    // matching PCRE2's (\S|\S.*?\S) behaviour.
-    auto find_const_close = [&](sz from, char marker) -> sz {
-        if (from >= n || is_ws(text[from])) return std::string::npos;
-        for (sz k = from; k < n; ++k) {
-            if (text[k] != marker) continue;
-            if (k == from) continue;                           // empty span
-            if (is_ws(text[k - 1])) continue;                 // content ends with ws
-            const char after = (k + 1 < n) ? text[k + 1] : '\0';
-            if (is_alnum(after) || after == marker) continue; // bad close boundary
-            return k;
-        }
-        return std::string::npos;
-    };
-
-    // Variant for constrained highlight '#':
-    // Content must start AND end with an alphanumeric character and may
-    // not contain '#' or '\n'.  Mirrors the regex:
-    //   #([a-zA-Z0-9][^#\n]*[a-zA-Z0-9]|[a-zA-Z0-9])#
-    // The first '#' encountered in the content is the only candidate for the
-    // closing marker (since '#' is forbidden in the content body).
-    auto find_hash_close = [&](sz from) -> sz {
-        if (from >= n || !is_alnum(text[from])) return std::string::npos;
-        for (sz k = from; k < n; ++k) {
-            if (text[k] == '\n') return std::string::npos;   // newline aborts
-            if (text[k] != '#') continue;
-            // First '#' encountered: this is the only possible close.
-            if (k == from) return std::string::npos;          // empty span
-            if (!is_alnum(text[k - 1])) return std::string::npos; // must end with alnum
-            const char after = (k + 1 < n) ? text[k + 1] : '\0';
-            if (is_alnum(after) || after == '#') return std::string::npos;
-            return k;
-        }
-        return std::string::npos;
-    };
-
-    // Find the first closing `marker` in text[from..n-1] where the content
-    // text[from..k-1] contains no whitespace characters.
-    // Used for ^superscript^ and ~subscript~ which carry no boundary restriction.
-    auto find_nowhitespace_close = [&](sz from, char marker) -> sz {
-        for (sz k = from; k < n; ++k) {
-            if (is_ws(text[k])) return std::string::npos;  // whitespace aborts
-            if (text[k] == marker && k > from) return k;
-        }
-        return std::string::npos;
-    };
-
-    // ── Main scan loop ────────────────────────────────────────────────────────
-    //
-    // At each position i:
-    //   1. If a double-marker (unconstrained) matches, emit it and advance.
-    //   2. Otherwise, try the corresponding single-marker (constrained).
-    //      For '*', '_', '`', '#': opening boundary is checked against
-    //      prev_out() (last byte already written to `out`).
-    //      For '^', '~': no opening boundary restriction.
-    //   3. If neither matches, emit the current character verbatim.
-    //
-    // When unconstrained fails we always fall through to the constrained check
-    // (no early continue/return).  This matches the regex-pipeline behaviour
-    // where each pattern is applied independently: a failed "**...**" does not
-    // suppress a subsequent "*...*" match starting at the same position.
-
-    sz i = 0;
-    while (i < n) {
-        const char c = text[i];
-        sz close = std::string::npos;
-
-        // ── '*' ───────────────────────────────────────────────────────────────
-        if (c == '*') {
-            // Unconstrained **...**  (priority over constrained)
-            if (i + 1 < n && text[i + 1] == '*') {
-                close = find_double_close(i + 2, '*');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<strong>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</strong>";
-                    i = close + 2;
-                    continue;
-                }
-                // Unconstrained did not match; fall through to constrained.
-            }
-            // Constrained *...*
-            if (ok_open_star()) {
-                close = find_const_close(i + 1, '*');
-                if (close != std::string::npos) {
-                    out += "<strong>";
-                    out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                    out += "</strong>";
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // ── '_' ───────────────────────────────────────────────────────────────
-        else if (c == '_') {
-            // Unconstrained __...__
-            if (i + 1 < n && text[i + 1] == '_') {
-                close = find_double_close(i + 2, '_');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<em>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</em>";
-                    i = close + 2;
-                    continue;
-                }
-                // Unconstrained did not match; fall through to constrained.
-            }
-            // Constrained _..._
-            if (ok_open_under()) {
-                close = find_const_close(i + 1, '_');
-                if (close != std::string::npos) {
-                    out += "<em>";
-                    out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                    out += "</em>";
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // ── '`' ───────────────────────────────────────────────────────────────
-        //
-        // Backtick code spans (`single` and ``double``) apply the quotes
-        // substitution to their content, matching asciidoctor's "normal" subs
-        // for constrained monospace.  Content may therefore contain nested
-        // inline markup such as _italic_ or *bold*.
-        else if (c == '`') {
-            // Unconstrained ``...``
-            if (i + 1 < n && text[i + 1] == '`') {
-                close = find_double_close(i + 2, '`');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<code>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</code>";
-                    i = close + 2;
-                    continue;
-                }
-                // Unconstrained did not match; fall through to constrained.
-            }
-            // Constrained `...`
-            if (ok_open_tick()) {
-                close = find_const_close(i + 1, '`');
-                if (close != std::string::npos) {
-                    out += "<code>";
-                    out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                    out += "</code>";
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // ── '#' ───────────────────────────────────────────────────────────────
-        else if (c == '#') {
-            // Unconstrained ##...##
-            if (i + 1 < n && text[i + 1] == '#') {
-                close = find_double_close(i + 2, '#');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<mark>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</mark>";
-                    i = close + 2;
-                    continue;
-                }
-                // Unconstrained did not match; fall through to constrained.
-            }
-            // Constrained #...# (content must start/end with alnum, no '#'/'\n')
-            if (ok_open_hash()) {
-                close = find_hash_close(i + 1);
-                if (close != std::string::npos) {
-                    out += "<mark>";
-                    out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                    out += "</mark>";
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // ── '^' ───────────────────────────────────────────────────────────────
-        else if (c == '^') {
-            // Unconstrained ^^...^^
-            if (i + 1 < n && text[i + 1] == '^') {
-                close = find_double_close(i + 2, '^');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<sup>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</sup>";
-                    i = close + 2;
-                    continue;
-                }
-                // Unconstrained failed; fall through to constrained with the
-                // current '^' as opening (regex \^(\S+?)\^, no boundary check).
-                // find_nowhitespace_close starts one past current i, so the
-                // second '^' of '^^' becomes the first content character.
-            }
-            // Constrained ^...^ (no whitespace in content, no boundary check)
-            close = find_nowhitespace_close(i + 1, '^');
-            if (close != std::string::npos) {
-                out += "<sup>";
-                out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                out += "</sup>";
-                i = close + 1;
-                continue;
-            }
-        }
-
-        // ── '~' ───────────────────────────────────────────────────────────────
-        else if (c == '~') {
-            // Unconstrained ~~...~~
-            if (i + 1 < n && text[i + 1] == '~') {
-                close = find_double_close(i + 2, '~');
-                if (close != std::string::npos && close > i + 2) {
-                    out += "<sub>";
-                    out += scan_inline_quotes(std::string(text, i + 2, close - i - 2));
-                    out += "</sub>";
-                    i = close + 2;
-                    continue;
-                }
-                // Fall through to constrained.
-            }
-            // Constrained ~...~ (no whitespace in content, no boundary check)
-            close = find_nowhitespace_close(i + 1, '~');
-            if (close != std::string::npos) {
-                out += "<sub>";
-                out += scan_inline_quotes(std::string(text, i + 1, close - i - 1));
-                out += "</sub>";
-                i = close + 1;
-                continue;
-            }
-        }
-
-        // ── '+' ───────────────────────────────────────────────────────────────
-        //
-        // Legacy monospace is verbatim (same as backtick code spans).
-        else if (c == '+') {
-            // Constrained +...+ (legacy monospace, no unconstrained form)
-            if (ok_open_plus()) {
-                close = find_const_close(i + 1, '+');
-                if (close != std::string::npos) {
-                    out += "<code>";
-                    out.append(text, i + 1, close - i - 1);
-                    out += "</code>";
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // ── Default: pass through ─────────────────────────────────────────────
-        out += c;
-        ++i;
+    // Unconstrained double markers take precedence. An empty or unmatched
+    // double marker can still start a constrained span.
+    if (marker != '+' && i + 1 < text.size() && text[i + 1] == marker) {
+        const sz close = text.find(text.substr(i, 2), i + 2);
+        if (close != View::npos && close > i + 2)
+            return InlineSpan{InlineKind::Markup, i, close + 2, i + 2, close};
     }
 
+    const sz from = i + 1;
+    if (from == text.size() || whitespace(text[from])) return {};
+    const bool script = marker == '^' || marker == '~';
+    if (!script && (prev == marker || alnum(prev))) return {};
+    if (marker == '*' && (prev == '/' || prev == ':')) return {};
+    if (marker == '#' && !alnum(text[from])) return {};
+
+    for (sz k = from + 1; k < text.size(); ++k) {
+        if (script && whitespace(text[k])) return {};
+        if (marker == '#' && text[k] == '\n') return {};
+        if (text[k] != marker) continue;
+        const char after = k + 1 < text.size() ? text[k + 1] : '\0';
+        const bool boundary = !alnum(after) && after != marker;
+        // A single '#' may not occur inside a constrained highlight.
+        if (marker == '#' && (!alnum(text[k - 1]) || !boundary)) return {};
+        if (script || (boundary && !whitespace(text[k - 1])))
+            return InlineSpan{InlineKind::Markup, i, k + 1, from, k};
+    }
+    return {};
+}
+
+inline void append_quotes(std::string& out, View text)
+{
+    for (sz i = 0; i < text.size(); ) {
+        const auto span = quote_at(text, i, i == 0 ? '\0' : out.back());
+        if (!span) {
+            out += text[i++];
+            continue;
+        }
+        View tag;
+        switch (text[i]) {
+            case '*': tag = "strong"; break;
+            case '_': tag = "em"; break;
+            case '#': tag = "mark"; break;
+            case '^': tag = "sup"; break;
+            case '~': tag = "sub"; break;
+            default:  tag = "code"; break;
+        }
+        out += '<'; out += tag; out += '>';
+        const View body = text.substr(span->body_start, span->body_end - span->body_start);
+        if (text[i] == '+') out += body;
+        else append_quotes(out, body);
+        out += "</"; out += tag; out += '>';
+        i = span->end;
+    }
+}
+
+// Locate the actual end of an attribute list or a pass / math body. Escaped
+// brackets stay in the source range: unescaping would invalidate offsets.
+inline sz close_bracket(View line, sz open)
+{
+    for (sz k = open + 1; k < line.size(); ++k) {
+        if (line[k] == ']') return k;
+        if (line[k] == '\\' && k + 1 < line.size()) ++k;
+    }
+    return View::npos;
+}
+
+inline sz passthrough_end(View line, sz i)
+{
+    if (line[i] == '+' && line.substr(i, 2) == "++") {
+        const sz width = line.substr(i, 3) == "+++" ? 3 : 2;
+        const sz close = line.find(line.substr(i, width), i + width);
+        if (close != View::npos) return close + width;
+    } else if (line[i] == 'p' && line.substr(i, 5) == "pass:") {
+        sz open = i + 5;
+        while (open < line.size() && ((line[open] >= 'a' && line[open] <= 'z') ||
+                                      line[open] == ',')) ++open;
+        if (open < line.size() && line[open] == '[') {
+            const sz close = close_bracket(line, open);
+            if (close != View::npos) return close + 1;
+        }
+    }
+    return View::npos;
+}
+
+inline bool anchor_id(View id)
+{
+    if (id.empty() || !(alpha(id.front()) || id.front() == '_' || id.front() == ':' ||
+                        static_cast<unsigned char>(id.front()) >= 0x80)) return false;
+    for (char c : id) {
+        if (!alnum(c) && c != '_' && c != '-' && c != '.' && c != ':' &&
+            static_cast<unsigned char>(c) < 0x80) return false;
+    }
+    return true;
+}
+
+// [[id,reftext]], [#id] and <<target,label>>. Section titles used as
+// cross-references can contain spaces; anchor names cannot.
+inline std::optional<InlineSpan> reference_at(View line, sz i)
+{
+    const View prefix = line.substr(i, 2);
+    const bool xref = prefix == "<<";
+    if (!xref && prefix != "[[" && prefix != "[#") return {};
+    const View suffix = xref ? ">>" : prefix == "[[" ? "]]" : "]";
+    const sz close = line.find(suffix, i + 2);
+    if (close == View::npos) return {};
+    const View body = line.substr(i + 2, close - i - 2);
+    View name = body.substr(0, body.find(prefix == "[#" ? "." : ","));
+    if (xref) {
+        if (name.find_first_of("<>") != View::npos) return {};
+        while (!name.empty() && whitespace(name.front())) name.remove_prefix(1);
+        while (!name.empty() && whitespace(name.back())) name.remove_suffix(1);
+        if (name.empty()) return {};
+    } else if (!anchor_id(name)) return {};
+    const sz start = static_cast<sz>(name.data() - line.data());
+    return InlineSpan{xref ? InlineKind::Xref : InlineKind::Anchor,
+                      i, close + suffix.size(), start, start + name.size()};
+}
+
+inline std::optional<InlineSpan> url_at(View line, sz i, sz host)
+{
+    sz end = host;
+    int parens = 0;
+    while (end < line.size()) {
+        const char c = line[end];
+        if (whitespace(c) || c == '<' || c == '>' || c == '[' || c == ']' || c == '"') break;
+        if (c == '(') ++parens;
+        if (c == ')' && --parens < 0) break;
+        ++end;
+    }
+    if (end == host) return {};
+    if (end < line.size() && line[end] == '[') {
+        const sz close = close_bracket(line, end);
+        if (close != View::npos) return InlineSpan{InlineKind::Link, i, close + 1, i, end};
+    }
+    // Sentence punctuation is not part of an unlabelled URL.
+    while (end > host && View(".,;:!?").find(line[end - 1]) != View::npos) --end;
+    if (end == host) return {};
+    return InlineSpan{InlineKind::Link, i, end, i, end};
+}
+
+inline std::optional<InlineSpan> macro_at(View line, sz i)
+{
+    sz colon = i;
+    while (colon < line.size() && line[colon] >= 'a' && line[colon] <= 'z') ++colon;
+    if (colon == line.size() || line[colon] != ':') return {};
+    const View name = line.substr(i, colon - i);
+    const sz from = colon + 1;
+    if (name == "mailto") return url_at(line, i, from);
+    if ((name == "http" || name == "https" || name == "ftp" || name == "irc" ||
+         name == "file") && line.substr(from, 2) == "//") return url_at(line, i, from + 2);
+
+    InlineKind kind;
+    if (name == "link") kind = InlineKind::Link;
+    else if (name == "image") kind = InlineKind::Image;
+    else if (name == "xref") kind = InlineKind::Xref;
+    else if (name == "anchor") kind = InlineKind::Anchor;
+    else if (name == "stem" || name == "latexmath" || name == "asciimath") kind = InlineKind::Stem;
+    else return {};
+
+    sz open = from;
+    if (kind != InlineKind::Stem) {
+        if (from == line.size() || line[from] == ':') return {}; // not a block macro
+        while (open < line.size() && line[open] != '[' && !whitespace(line[open])) ++open;
+        if (open == from) return {};
+        if (kind == InlineKind::Anchor && !anchor_id(line.substr(from, open - from))) return {};
+    }
+    if (open == line.size() || line[open] != '[') return {};
+    const sz close = close_bracket(line, open);
+    if (close == View::npos) return {};
+    if (kind == InlineKind::Stem) return InlineSpan{kind, i, close + 1, open + 1, close};
+    return InlineSpan{kind, i, close + 1, from, open};
+}
+
+inline std::optional<InlineSpan> span_at(View line, sz i)
+{
+    const char c = line[i];
+    const char prev = i == 0 ? '\0' : line[i - 1];
+    if (c == '[' || c == '<') return reference_at(line, i);
+    if (c == '{') {
+        const sz from = i + 1;
+        if (from == line.size() || !(alnum(line[from]) || line[from] == '_')) return {};
+        sz k = from + 1;
+        while (k < line.size() && (alnum(line[k]) || line[k] == '_' || line[k] == '-')) ++k;
+        if (k < line.size() && line[k] == '}')
+            return InlineSpan{InlineKind::Attribute, i, k + 1, from, k};
+        return {};
+    }
+    if (c >= 'a' && c <= 'z') {
+        if (alnum(prev) || prev == '_' || prev == ':') return {};
+        return macro_at(line, i);
+    }
+    return quote_at(line, i, prev);
+}
+
+} // namespace inline_detail
+
+/// Apply inline quote substitutions after special-character substitution.
+[[nodiscard]] inline std::string scan_inline_quotes(const std::string& text)
+{
+    std::string out;
+    out.reserve(text.size() + text.size() / 4);
+    inline_detail::append_quotes(out, text);
     return out;
+}
+
+/// Scan raw source left to right. The outermost match owns its entire range,
+/// including the label, so spans are ordered and never overlap. Consume an
+/// escaped macro as a unit to avoid rediscovering its target as a bare URL.
+[[nodiscard]] inline std::vector<InlineSpan> scan_inline_spans(std::string_view line)
+{
+    std::vector<InlineSpan> spans;
+    for (std::size_t i = 0; i < line.size(); ) {
+        const bool escaped = line[i] == '\\';
+        if (escaped && ++i == line.size()) break;
+        const auto end = inline_detail::passthrough_end(line, i);
+        if (end != std::string_view::npos) {
+            i = end;
+        } else if (const auto span = inline_detail::span_at(line, i)) {
+            if (!escaped) spans.push_back(*span);
+            i = span->end;
+        } else {
+            ++i;
+        }
+    }
+    return spans;
 }
 
 } // namespace asciiquack

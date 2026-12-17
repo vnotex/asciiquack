@@ -181,7 +181,7 @@ private:
     /// Apply normal substitutions to inline text (with counter/footnote ctx).
     [[nodiscard]] std::string subs(const std::string& text,
                                    const Document&    doc) const {
-        InlineContext ctx{doc.attributes(), &counters_, &footnotes_};
+        InlineContext ctx{doc.attributes(), &counters_, &footnotes_, !doc.sourcemap()};
         return apply_normal_subs(text, doc.attributes(), &ctx);
     }
 
@@ -387,12 +387,14 @@ private:
 
         if (!embedded) {
             out << "</div>\n";  // #content
+        }
 
-            // ── Footnotes section ────────────────────────────────────────────
-            if (!footnotes_.empty()) {
-                convert_footnotes(footnotes_, doc, out);
-            }
+        // Embedded fragments also own the definitions for their inline references.
+        if (!footnotes_.empty()) {
+            convert_footnotes(footnotes_, doc, out);
+        }
 
+        if (!embedded) {
             out << "<div id=\"footer\">\n";
             out << "<div id=\"footer-text\">\n";
             const auto& rev = doc.revision();

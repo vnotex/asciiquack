@@ -49,6 +49,12 @@ using ListPtr    = std::shared_ptr<List>;
 using ListItemPtr = std::shared_ptr<ListItem>;
 using TablePtr   = std::shared_ptr<Table>;
 
+/// Inclusive, one-based lines in the primary input. {0, 0} means unmapped.
+struct SourceRange {
+    int first = 0;
+    int last = 0;
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Enumerations
 // ─────────────────────────────────────────────────────────────────────────────
@@ -153,6 +159,13 @@ public:
     [[nodiscard]] BlockContext  context()      const noexcept { return context_; }
     [[nodiscard]] ContentModel  content_model() const noexcept { return content_model_; }
     [[nodiscard]] Block*        parent()       const noexcept { return parent_; }
+    /// Excludes leading block decorations. Documents map just the title line;
+    /// list items map their own text, with attached blocks mapped separately.
+    [[nodiscard]] SourceRange source_range() const noexcept { return source_range_; }
+
+    void set_source_range(int first, int last) noexcept {
+        source_range_ = first > 0 && last >= first ? SourceRange{first, last} : SourceRange{};
+    }
 
     void set_parent(Block* p) noexcept { parent_ = p; }
     void set_context(BlockContext ctx) noexcept { context_ = ctx; }
@@ -249,6 +262,7 @@ protected:
     BlockContext  context_;
     Block*        parent_;
     ContentModel  content_model_;
+    SourceRange   source_range_;
 
     std::string id_;
     std::string title_;
@@ -401,6 +415,17 @@ public:
 
     // ── Document settings ─────────────────────────────────────────────────────
 
+    [[nodiscard]] bool sourcemap() const noexcept { return sourcemap_; }
+    [[nodiscard]] const std::vector<SourceRange>& comments() const noexcept { return comments_; }
+    [[nodiscard]] const std::unordered_map<std::string, int>& attribute_lines() const noexcept {
+        return attribute_lines_;
+    }
+    [[nodiscard]] const std::vector<std::string>& diagnostics() const noexcept { return diagnostics_; }
+    /// A null sink retains the command-line parser's stderr reporting.
+    [[nodiscard]] std::vector<std::string>* diagnostic_sink() noexcept {
+        return sourcemap_ ? &diagnostics_ : nullptr;
+    }
+
     [[nodiscard]] SafeMode safe_mode()  const noexcept { return safe_mode_; }
     void set_safe_mode(SafeMode sm)           { safe_mode_ = sm; }
 
@@ -486,6 +511,11 @@ public:
     }
 
 private:
+    friend class Parser;
+    bool           sourcemap_ = false;
+    std::vector<SourceRange> comments_;
+    std::unordered_map<std::string, int> attribute_lines_;
+    std::vector<std::string> diagnostics_;
     DocumentHeader header_;
     SafeMode       safe_mode_     = SafeMode::Secure;
     int            section_counter_ = 0;
