@@ -20,6 +20,7 @@
 
 #include "inline_scanner.hpp"
 #include <cctype>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -42,6 +43,13 @@ struct FootnoteEntry {
     std::string text;     ///< footnote body text
 };
 
+/// Optional HTML callbacks receive authored, unexpanded source. Destinations
+/// are raw URLs (including any fragment marker); math returns finished HTML.
+struct InlineHtmlHooks {
+    std::function<std::string(InlineKind, const std::string&, int)> destination;
+    std::function<std::string(const std::string&, const std::string&, bool)> math;
+};
+
 /// Context passed through the inline substitution pipeline.
 /// The caller (Html5Converter) owns this and passes it by pointer.
 struct InlineContext {
@@ -54,6 +62,8 @@ struct InlineContext {
     std::vector<FootnoteEntry>* footnotes = nullptr;
 
     bool warn_on_missing_attribute = true;
+    const InlineHtmlHooks* html_hooks = nullptr;
+    int source_line = -1;  ///< Zero-based owning source line, or -1 if unknown.
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,18 +184,35 @@ struct InlineContext {
 // 1. Special characters
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Escape HTML special characters: & < >
-[[nodiscard]] inline std::string sub_specialchars(const std::string& text) {
-    std::string out;
-    out.reserve(text.size() + 16);
+namespace detail {
+
+inline void append_escaped(std::string& out, std::string_view text, bool attribute = false) {
     for (char c : text) {
         switch (c) {
             case '&': out += "&amp;";  break;
             case '<': out += "&lt;";   break;
             case '>': out += "&gt;";   break;
+            case '"': if (attribute) { out += "&quot;"; } else { out += c; } break;
+            case '\'': if (attribute) { out += "&#39;"; } else { out += c; } break;
             default:  out += c;        break;
         }
     }
+}
+
+} // namespace detail
+
+/// Escape HTML special characters: & < >
+[[nodiscard]] inline std::string sub_specialchars(const std::string& text) {
+    std::string out;
+    out.reserve(text.size() + 16);
+    detail::append_escaped(out, text);
+    return out;
+}
+
+[[nodiscard]] inline std::string escape_html_attribute(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    detail::append_escaped(out, text, true);
     return out;
 }
 
@@ -198,11 +225,6 @@ struct InlineContext {
 // Unconstrained (**text**, __text__, ``text``, ##text##, ^^text^^, ~~text~~)
 //   – no boundary restriction
 
-namespace detail {
-
-/// (No longer used — kept as an empty namespace to avoid downstream breaks.)
-
-} // namespace detail
 
 /// Apply inline quote substitutions (*bold*, _italic_, etc.).
 ///
@@ -399,10 +421,38 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
 // 5. Inline macros
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Apply inline macro substitutions (links, images, xrefs, anchors).
-///
-/// Single left-to-right pass over the text.  No regex required.
-[[nodiscard]] inline std::string sub_macros(const std::string& text) {
+namespace detail {
+
+// An inline image may supply dimensions by name or by position. The original
+// converter recognizes only named dimensions; keep that behavior by default.
+struct ImageFields {
+    std::string_view alt, width, height;
+};
+
+inline ImageFields image_fields(std::string_view bracket, bool positional) {
+    ImageFields fields;
+    for (std::size_t index = 0; !bracket.empty(); ++index) {
+        const auto comma = bracket.find(',');
+        auto field = bracket.substr(0, comma);
+        bracket.remove_prefix(comma == std::string_view::npos ? bracket.size() : comma + 1);
+        while (!field.empty() && (field.front() == ' ' || field.front() == '\t')) field.remove_prefix(1);
+        while (!field.empty() && (field.back() == ' ' || field.back() == '\t')) field.remove_suffix(1);
+        const auto eq = field.find('=');
+        if (eq != std::string_view::npos) {
+            const auto name = field.substr(0, eq);
+            const auto value = field.substr(eq + 1);
+            if (name == "width") fields.width = value;
+            else if (name == "height") fields.height = value;
+            else if (positional && name == "alt") fields.alt = value;
+        } else if (index == 0) fields.alt = field;
+        else if (positional && index == 1) fields.width = field;
+        else if (positional && index == 2) fields.height = field;
+    }
+    return fields;
+}
+
+// When raw source spans own references and math, process only UI macros here.
+inline std::string macro_text(const std::string& text, bool resources) {
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -420,33 +470,6 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         return std::string::npos;
     };
 
-    // Parse inline image bracket: "alt,width=N,height=N" etc.
-    auto parse_img_bracket = [](const std::string& bracket,
-                                std::string& alt,
-                                std::string& width_val,
-                                std::string& height_val) {
-        alt.clear(); width_val.clear(); height_val.clear();
-        std::istringstream ss(bracket);
-        std::string tok;
-        bool first = true;
-        while (std::getline(ss, tok, ',')) {
-            auto b = tok.find_first_not_of(" \t");
-            auto e = tok.find_last_not_of(" \t");
-            if (b == std::string::npos) { first = false; continue; }
-            tok = tok.substr(b, e - b + 1);
-            auto eq = tok.find('=');
-            if (eq == std::string::npos) {
-                if (first) { alt = tok; }
-            } else {
-                std::string key = tok.substr(0, eq);
-                std::string val = tok.substr(eq + 1);
-                if (key == "width")  { width_val  = val; }
-                if (key == "height") { height_val = val; }
-            }
-            first = false;
-        }
-    };
-
     std::string out;
     out.reserve(text.size() + 64);
     const std::size_t n = text.size();
@@ -455,7 +478,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         const char c = text[i];
 
         // ── [[anchor]] ──────────────────────────────────────────────────────
-        if (c == '[' && sw(i, "[[")) {
+        if (resources && c == '[' && sw(i, "[[")) {
             std::size_t j = i + 2;
             if (j < n && (std::isalpha(static_cast<unsigned char>(text[j])) ||
                           text[j] == '_' || text[j] == ':')) {
@@ -479,7 +502,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── &lt;&lt;id[,text]&gt;&gt; ────────────────────────────────────
-        if (c == '&' && sw(i, "&lt;&lt;")) {
+        if (resources && c == '&' && sw(i, "&lt;&lt;")) {
             std::size_t j = i + 8;
             const std::size_t id_s = j;
             while (j < n && text[j] != ',' && !sw(j, "&gt;")) { ++j; }
@@ -506,7 +529,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── xref:id[text] ────────────────────────────────────────────────
-        if (c == 'x' && sw(i, "xref:")) {
+        if (resources && c == 'x' && sw(i, "xref:")) {
             std::size_t j = i + 5;
             const std::size_t id_s = j;
             while (j < n && text[j] != '[' && text[j] != ' ' && text[j] != '\t') { ++j; }
@@ -524,7 +547,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── link:url[text] ───────────────────────────────────────────────
-        if (c == 'l' && sw(i, "link:")) {
+        if (resources && c == 'l' && sw(i, "link:")) {
             std::size_t j = i + 5;
             const std::size_t url_s = j;
             while (j < n && text[j] != '[') { ++j; }
@@ -542,7 +565,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── https?://url  (auto-link) ────────────────────────────────────
-        if (c == 'h' && (sw(i, "https://") || sw(i, "http://"))) {
+        if (resources && c == 'h' && (sw(i, "https://") || sw(i, "http://"))) {
             const bool in_href = (!out.empty() && out.back() == '"');
             std::size_t j = i;
             while (j < n && text[j] != ' ' && text[j] != '\t' && text[j] != '\n' &&
@@ -561,7 +584,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── image:path[attrs]  (inline image, not image::) ───────────────
-        if (c == 'i' && sw(i, "image:") &&
+        if (resources && c == 'i' && sw(i, "image:") &&
             !(i + 6 < n && text[i + 6] == ':')) {
             std::size_t j = i + 6;
             const std::size_t tgt_s = j;
@@ -570,16 +593,14 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
                 std::string target(text, tgt_s, j - tgt_s);
                 const std::size_t cls = close_bracket(j + 1);
                 if (cls != std::string::npos) {
-                    std::string bracket(text, j + 1, cls - j - 1);
-                    std::string alt, width_val, height_val;
-                    parse_img_bracket(bracket, alt, width_val, height_val);
+                    const auto fields = image_fields(std::string_view(text).substr(j + 1, cls - j - 1), false);
                     out += "<span class=\"image\"><img src=\"";
                     out += target;
                     out += "\" alt=\"";
-                    out += sub_specialchars(alt);
+                    append_escaped(out, fields.alt);
                     out += "\"";
-                    if (!width_val.empty())  { out += " width=\"";  out += width_val;  out += "\""; }
-                    if (!height_val.empty()) { out += " height=\""; out += height_val; out += "\""; }
+                    if (!fields.width.empty())  { out += " width=\"";  out += fields.width;  out += "\""; }
+                    if (!fields.height.empty()) { out += " height=\""; out += fields.height; out += "\""; }
                     out += "></span>";
                     i = cls + 1;
                     continue;
@@ -657,9 +678,9 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         }
 
         // ── stem/latexmath/asciimath:[expr] ──────────────────────────────
-        if ((c == 's' && sw(i, "stem:[")) ||
-            (c == 'l' && sw(i, "latexmath:[")) ||
-            (c == 'a' && sw(i, "asciimath:["))) {
+        if (resources && ((c == 's' && sw(i, "stem:[")) ||
+                          (c == 'l' && sw(i, "latexmath:[")) ||
+                          (c == 'a' && sw(i, "asciimath:[")))) {
             std::size_t bracket_pos = text.find('[', i);
             if (bracket_pos != std::string::npos) {
                 const std::size_t cls = close_bracket(bracket_pos + 1);
@@ -682,6 +703,34 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
     }
 
     return out;
+}
+
+// Only render a note if it will actually be emitted. In particular, repeated
+// references to the same note must not report its resources more than once.
+template<class Render>
+inline void append_footnote(std::string& out, std::vector<FootnoteEntry>& notes,
+                            std::string id, Render&& render) {
+    int number = 0;
+    if (!id.empty()) {
+        for (const auto& entry : notes) {
+            if (entry.id == id) { number = entry.number; break; }
+        }
+    }
+    if (number == 0) {
+        number = static_cast<int>(notes.size()) + 1;
+        notes.push_back({number, std::move(id), render()});
+    }
+    const std::string num = std::to_string(number);
+    out += "<sup class=\"footnote\"><a id=\"_footnoteref_" + num + "\" "
+           "class=\"footnote\" href=\"#_footnotedef_" + num + "\" "
+           "title=\"View footnote.\">" + num + "</a></sup>";
+}
+
+} // namespace detail
+
+/// Apply inline macro substitutions (links, images, xrefs, anchors).
+[[nodiscard]] inline std::string sub_macros(const std::string& text) {
+    return detail::macro_text(text, true);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -764,7 +813,7 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
     }
 
     // ── footnote:[text] / footnoteref:[id,text] ───────────────────────────────
-    if (out.find("footnote") != std::string::npos && ctx.footnotes) {
+    if (!ctx.html_hooks && out.find("footnote") != std::string::npos && ctx.footnotes) {
         std::string after;
         after.reserve(out.size());
         const std::size_t n = out.size();
@@ -792,24 +841,8 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
                                 fn_text = content;
                             }
 
-                            int fn_num = 0;
-                            if (!fn_id.empty()) {
-                                for (const auto& e : *ctx.footnotes) {
-                                    if (e.id == fn_id) { fn_num = e.number; break; }
-                                }
-                            }
-                            if (fn_num == 0) {
-                                fn_num = static_cast<int>(ctx.footnotes->size()) + 1;
-                                ctx.footnotes->push_back({fn_num, fn_id, fn_text});
-                            }
-
-                            const std::string fn_s = std::to_string(fn_num);
-                            after += "<sup class=\"footnote\">"
-                                     "<a id=\"_footnoteref_" + fn_s + "\" "
-                                     "class=\"footnote\" "
-                                     "href=\"#_footnotedef_" + fn_s + "\" "
-                                     "title=\"View footnote.\">" +
-                                     fn_s + "</a></sup>";
+                            detail::append_footnote(after, *ctx.footnotes, std::move(fn_id),
+                                                    [&] { return std::move(fn_text); });
                             i = cls + 1;
                             continue;
                         }
@@ -837,6 +870,191 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
 // Combined pipelines
 // ─────────────────────────────────────────────────────────────────────────────
 
+namespace detail {
+
+inline std::string unescape_brackets(std::string_view source) {
+    std::string text;
+    text.reserve(source.size());
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        if (source[i] == '\\' && i + 1 < source.size() && source[i + 1] == ']') ++i;
+        text += source[i];
+    }
+    return text;
+}
+
+inline void append_passthrough(std::string& out, std::string_view source) {
+    if (source.front() == '+') {
+        if (source.substr(0, 3) == "+++") out += source.substr(3, source.size() - 6);
+        else append_escaped(out, source.substr(2, source.size() - 4));
+        return;
+    }
+    const auto open = source.find('[');
+    const auto spec = source.substr(5, open - 5);
+    auto text = unescape_brackets(source.substr(open + 1, source.size() - open - 2));
+    if (spec.find('c') != std::string_view::npos) text = sub_specialchars(text);
+    if (spec.find('q') != std::string_view::npos) text = sub_quotes(text);
+    out += text;
+}
+
+// A footnote can itself contain links, images, etc. Accept both nested []
+// and the conventional escaped closing bracket inside a footnote body.
+inline std::size_t footnote_end(std::string_view text, std::size_t open) {
+    std::size_t depth = 1;
+    for (std::size_t i = open + 1; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) {
+            ++i; // Escaped brackets inside a nested macro do not close it.
+        } else if (text[i] == '[') ++depth;
+        else if (text[i] == ']' && --depth == 0) return i;
+    }
+    return std::string_view::npos;
+}
+
+// Stream protected regions straight to the result. No placeholder bytes can
+// collide with authored text or attribute values, and no generated HTML goes
+// back through the macro scanner.
+struct HtmlInlines {
+    using View = std::string_view;
+    const std::unordered_map<std::string, std::string>& attrs;
+    InlineContext& ctx;
+
+    void plain(std::string& out, View source, bool label = false, bool in_note = false) const {
+        if (source.empty()) return;
+        const bool unescape = (label || in_note) && source.find("\\]") != View::npos;
+        if (!unescape && !label && source.find_first_of("{-.('<=:") == View::npos) {
+            append_escaped(out, source);
+            return;
+        }
+        std::string text = unescape ? unescape_brackets(source) : std::string(source);
+        if (text.find('{') != View::npos) text = sub_attributes(text, attrs, ctx.warn_on_missing_attribute);
+        text = sub_specialchars(text);
+        if (label) text = sub_quotes(text);
+        text = sub_replacements(text);
+        if (text.find(':') != View::npos) {
+            text = macro_text(text, false);
+            if (ctx.counters && text.find("counter") != View::npos) text = sub_macros_with_ctx(text, ctx);
+        }
+        out += text;
+    }
+
+    void resource(std::string& out, View source, const InlineSpan& span, View body) const {
+        const auto& hooks = *ctx.html_hooks;
+        const std::string raw(body);
+        std::string url;
+        if (hooks.destination) url = hooks.destination(span.kind, raw, ctx.source_line);
+        else {
+            url = sub_attributes(raw, attrs, ctx.warn_on_missing_attribute);
+            if (span.kind == InlineKind::Xref) url.insert(0, 1, '#');
+        }
+        View label;
+        if (source[span.start] == '<') {
+            const auto tail = source.substr(span.body_end, span.end - span.body_end - 2);
+            const auto comma = tail.find(',');
+            if (comma != View::npos) {
+                label = tail.substr(comma + 1);
+                while (!label.empty() && inline_detail::whitespace(label.front())) label.remove_prefix(1);
+                while (!label.empty() && inline_detail::whitespace(label.back())) label.remove_suffix(1);
+            }
+        } else if (span.body_end < span.end) {
+            label = source.substr(span.body_end + 1, span.end - span.body_end - 2);
+        }
+        if (span.kind == InlineKind::Image) {
+            auto bracket = unescape_brackets(label);
+            if (label.find('{') != View::npos) bracket = sub_attributes(bracket, attrs, ctx.warn_on_missing_attribute);
+            const auto fields = image_fields(bracket, true);
+            out += "<span class=\"image\"><img src=\"";
+            append_escaped(out, url, true);
+            out += "\" alt=\"";
+            append_escaped(out, fields.alt, true);
+            if (!fields.width.empty()) { out += "\" width=\""; append_escaped(out, fields.width, true); }
+            if (!fields.height.empty()) { out += "\" height=\""; append_escaped(out, fields.height, true); }
+            out += "\"></span>";
+            return;
+        }
+        out += "<a href=\"";
+        append_escaped(out, url, true);
+        out += "\">";
+        if (!label.empty()) plain(out, label, true);
+        else if (body.find('{') == View::npos) append_escaped(out, body);
+        else append_escaped(out, sub_attributes(raw, attrs, ctx.warn_on_missing_attribute));
+        out += "</a>";
+    }
+
+    void append(std::string& out, View source, bool notes = true) const {
+        std::size_t pending = 0;
+        for (std::size_t i = 0; i < source.size(); ) {
+            if (notes && ctx.footnotes && source[i] == 'f' && source.substr(i, 8) == "footnote") {
+                const bool ref = source.substr(i + 8, 3) == "ref";
+                const auto colon = i + (ref ? 11 : 8);
+                if (source.substr(colon, 2) == ":[") {
+                    const auto close = footnote_end(source, colon + 1);
+                    if (close != View::npos) {
+                        if (i > pending && source[i - 1] == '\\') {
+                            plain(out, source.substr(pending, i - pending - 1));
+                            append_escaped(out, source.substr(i, close + 1 - i));
+                            pending = i = close + 1;
+                            continue;
+                        }
+                        plain(out, source.substr(pending, i - pending));
+                        auto body = source.substr(colon + 2, close - colon - 2);
+                        std::string id;
+                        if (ref) {
+                            const auto comma = body.find(',');
+                            id = body.substr(0, comma);
+                            body.remove_prefix(comma == View::npos ? body.size() : comma + 1);
+                            while (!body.empty() && body.front() == ' ') body.remove_prefix(1);
+                        }
+                        append_footnote(out, *ctx.footnotes, std::move(id), [&] {
+                            std::string html;
+                            // Keep escapes until the inner macro has located its own end.
+                            append(html, body, false);
+                            return html;
+                        });
+                        pending = i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            const auto token = inline_detail::source_token(source, i);
+            if (!token.passthrough && (!token.span ||
+                (!token.escaped && token.span->kind == InlineKind::Attribute))) {
+                i = token.end;
+                continue;
+            }
+            plain(out, source.substr(pending, i - pending), false, !notes);
+            if (token.escaped) append_escaped(out, source.substr(i + 1, token.end - i - 1));
+            else if (token.passthrough) append_passthrough(out, source.substr(i, token.end - i));
+            else {
+                const auto& span = *token.span;
+                const auto body = source.substr(span.body_start, span.body_end - span.body_start);
+                if (span.kind == InlineKind::Markup) {
+                    const auto tag = inline_detail::quote_tag(source[i]);
+                    out += '<'; out += tag; out += '>';
+                    if (tag == "code") append_escaped(out, body);
+                    else append(out, body, notes);
+                    out += "</"; out += tag; out += '>';
+                } else if (span.kind == InlineKind::Stem) {
+                    const auto style = source.substr(i, span.body_start - i - 2);
+                    if (ctx.html_hooks->math) out += ctx.html_hooks->math(std::string(style), std::string(body), false);
+                    else {
+                        const bool ascii = style == "asciimath";
+                        out += ascii ? "`" : "\\(";
+                        append_escaped(out, body);
+                        out += ascii ? "`" : "\\)";
+                    }
+                } else if (span.kind == InlineKind::Anchor) {
+                    out += "<a id=\"";
+                    append_escaped(out, body, true);
+                    out += "\"></a>";
+                } else resource(out, source, span, body);
+            }
+            pending = i = token.end;
+        }
+        plain(out, source.substr(pending), false, !notes);
+    }
+};
+
+} // namespace detail
+
 /// Apply the "normal" substitution pipeline to inline text:
 ///   pass-extract → specialcharacters → quotes → attributes →
 ///   replacements → macros → post → pass-restore
@@ -846,6 +1064,15 @@ inline void report_warning(std::string message, std::vector<std::string>* diagno
         const std::unordered_map<std::string, std::string>&   attrs,
         InlineContext* ctx = nullptr)
 {
+    if (ctx && ctx->html_hooks) {
+        std::string html;
+        html.reserve(text.size());
+        const bool hard_break = text.size() >= 2 && text.compare(text.size() - 2, 2, " +") == 0;
+        detail::HtmlInlines{attrs, *ctx}.append(html, std::string_view(text).substr(0, text.size() - (hard_break ? 2 : 0)));
+        if (hard_break) html += "<br>";
+        return html;
+    }
+
     // Extract pass:[] regions first so they are protected from all other subs.
     std::vector<std::string> pass_stash;
     std::string s = extract_pass_macros(text, pass_stash);

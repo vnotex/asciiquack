@@ -17,7 +17,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -159,15 +161,31 @@ namespace asciiquack {
 // Html5Converter
 // ─────────────────────────────────────────────────────────────────────────────
 
-class Html5Converter {
-public:
-    Html5Converter() = default;
+/// Optional, synchronous hooks for an HTML viewer. IDs and destinations are
+/// unescaped; heading_anchor, listing and math return ready-to-insert HTML.
+struct Html5Options {
+    bool include_title = false;    ///< Also render the document title in embedded output.
+    bool source_positions = false; ///< Zero-based, inclusive lines for mapped elements.
+    std::function<std::string(const Block&)> heading_id;  ///< Document or Section.
+    std::function<std::string(const std::string&)> heading_anchor;
+    /// Index in the complete TOC, before filtering by toclevels.
+    std::function<std::string(const TocEntry&, std::size_t)> toc_id;
+    /// Render the entire pre element, including any source positions.
+    std::function<std::string(const Block&, const std::string&)> listing;
+    std::function<std::string(const std::string&, const std::string&, bool)> math;
+    InlineHtmlHooks inline_hooks;
+};
 
-    /// Convert a parsed Document to an HTML 5 string.
+namespace detail {
+
+class Html5Conversion {
+public:
+    explicit Html5Conversion(const Html5Options* options)
+        : options_(options),
+          inline_hooks_(options && (options->inline_hooks.destination || options->inline_hooks.math)
+                            ? &options->inline_hooks : nullptr) {}
+
     [[nodiscard]] std::string convert(const Document& doc) const {
-        // Reset per-conversion state
-        counters_.clear();
-        footnotes_.clear();
         OutputBuffer out;
         convert_document(doc, out);
         return out.release();
@@ -175,21 +193,78 @@ public:
 
 private:
     // ── Per-conversion mutable state ──────────────────────────────────────────
+    const Html5Options* options_;
+    const InlineHtmlHooks* inline_hooks_;
     mutable std::unordered_map<std::string, int> counters_;   ///< counter: macros
     mutable std::vector<FootnoteEntry>           footnotes_;  ///< footnote: macros
 
     // ── Shorthand helpers ─────────────────────────────────────────────────────
 
+    static int source_line(const Block& block) {
+        const int first = block.source_range().first;
+        return first > 0 ? first - 1 : -1;
+    }
+
     /// Apply normal substitutions to inline text (with counter/footnote ctx).
     [[nodiscard]] std::string subs(const std::string& text,
-                                   const Document&    doc) const {
-        InlineContext ctx{doc.attributes(), &counters_, &footnotes_, !doc.sourcemap()};
+                                   const Document& doc, const Block& owner) const {
+        InlineContext ctx{doc.attributes(), &counters_, &footnotes_, !doc.sourcemap(),
+                          inline_hooks_, source_line(owner)};
         return apply_normal_subs(text, doc.attributes(), &ctx);
     }
 
     /// Escape HTML characters only (for code / literal content).
     [[nodiscard]] static std::string verbatim(const std::string& text) {
         return apply_verbatim_subs(text);
+    }
+
+    // Preserve the native converter's attribute serialization without options.
+    void attribute(OutputBuffer& out, std::string_view value) const {
+        if (options_ && value.find_first_of("&<>\"'") != std::string_view::npos) {
+            out << escape_html_attribute(value);
+        } else {
+            out << value;
+        }
+    }
+
+    bool mapped(const Block& block) const {
+        return options_ && options_->source_positions && block.source_range().first > 0;
+    }
+
+    // If a class attribute is open, append to it and close its quote even
+    // when the element has no source mapping. Never emit a second class.
+    void source_attrs(OutputBuffer& out, const Block& block, bool class_open = false) const {
+        if (!mapped(block)) {
+            if (class_open) { out << '"'; }
+            return;
+        }
+        const auto range = block.source_range();
+        const int last = block.context() == BlockContext::Section ? range.first : range.last;
+        out << (class_open ? " source-line\"" : " class=\"source-line\"")
+            << " data-source-line=\"" << range.first - 1
+            << "\" data-source-line-end=\"" << last - 1 << '"';
+    }
+
+    void emit_id_attr(const Block& block, OutputBuffer& out) const {
+        if (!block.id().empty()) {
+            out << " id=\"";
+            attribute(out, block.id());
+            out << '"';
+        }
+    }
+
+    void block_classes(OutputBuffer& out, const Block& block, std::string_view css,
+                       std::string_view extra = {}, std::string_view role = {}) const {
+        out << " class=\"" << css;
+        if (!extra.empty()) { out << ' '; attribute(out, extra); }
+        if (!role.empty()) { out << ' '; attribute(out, role); }
+        source_attrs(out, block, true);
+    }
+
+    void convert_title(const Block& block, const Document& doc, OutputBuffer& out) const {
+        if (block.has_title()) {
+            out << "<div class=\"title\">" << subs(block.title(), doc, block) << "</div>\n";
+        }
     }
 
     // ── Document structure ────────────────────────────────────────────────────
@@ -290,7 +365,8 @@ private:
                     }
                     out << "<h1>" << manpage_title << " Manual Page</h1>\n";
                 } else {
-                    out << "<h1>" << subs(doc.doctitle(), doc) << "</h1>\n";
+                    if (options_) { convert_heading(doc, doc, out, 1, doc.doctitle()); }
+                    else { out << "<h1>" << subs(doc.doctitle(), doc, doc) << "</h1>\n"; }
                 }
             }
 
@@ -327,16 +403,17 @@ private:
                 out << "</div>\n";
             }
             out << "</div>\n";  // #header
+        } else if (options_ && options_->include_title && !doc.doctitle().empty()) {
+            convert_heading(doc, doc, out, 1, doc.doctitle());
+        }
 
-            // TOC placement: auto (in header) or preamble (after preamble)
-            if (doc.has_attr("toc")) {
-                const std::string& placement =
-                    doc.attr("toc-placement", "auto");
-                if (placement == "auto" || placement.empty()) {
-                    convert_toc(doc, out);
-                }
-            }
-
+        // Embedded viewers may opt into the document's authored TOC.
+        const bool show_toc = (!embedded || (options_ && options_->toc_id)) && doc.has_attr("toc");
+        if (show_toc) {
+            const auto& placement = doc.attr("toc-placement");
+            if (placement == "auto" || placement.empty()) { convert_toc(doc, out); }
+        }
+        if (!embedded) {
             out << "<div id=\"content\">\n";
         }
 
@@ -373,14 +450,10 @@ private:
                 out << "</div>\n";  // sectionbody
                 out << "</div>\n";  // #preamble
             }
+        }
 
-            // TOC after preamble (toc-placement: preamble)
-            if (!embedded && doc.has_attr("toc")) {
-                const std::string& placement = doc.attr("toc-placement", "auto");
-                if (placement == "preamble") {
-                    convert_toc(doc, out);
-                }
-            }
+        if (show_toc && (!preamble_blocks.empty() || embedded) && doc.attr("toc-placement") == "preamble") {
+            convert_toc(doc, out);
         }
 
         for (const Block* b : section_blocks) {
@@ -474,24 +547,24 @@ private:
                 convert_floating_title(block, doc, out);
                 break;
             case BlockContext::Toc:
-                convert_toc(doc, out);
+                convert_toc(doc, out, &block);
                 break;
             case BlockContext::Pass: {
                 // Check if this is a stem block
                 const std::string& s = block.style();
-                if (s == "stem" || s == "latexmath") {
-                    // Display math: \[...\]
-                    out << "<div class=\"stemblock\">\n"
-                        << "<div class=\"content\">\n"
-                        << "\\[" << block.source() << "\\]\n"
-                        << "</div>\n"
-                        << "</div>\n";
-                } else if (s == "asciimath") {
-                    out << "<div class=\"stemblock\">\n"
-                        << "<div class=\"content\">\n"
-                        << "`" << block.source() << "`\n"
-                        << "</div>\n"
-                        << "</div>\n";
+                if (s == "stem" || s == "latexmath" || s == "asciimath") {
+                    out << "<div";
+                    block_classes(out, block, "stemblock");
+                    if (options_) { emit_id_attr(block, out); }
+                    out << ">\n<div class=\"content\">\n";
+                    if (options_ && options_->math) {
+                        out << options_->math(s, block.source(), true);
+                    } else if (s == "asciimath") {
+                        out << '`' << block.source() << '`';
+                    } else {
+                        out << "\\[" << block.source() << "\\]";
+                    }
+                    out << "\n</div>\n</div>\n";
                 } else {
                     // Raw passthrough: emit content without any substitutions
                     out << block.source() << '\n';
@@ -499,63 +572,69 @@ private:
                 break;
             }
             case BlockContext::ThematicBreak:
-                out << "<hr>\n";
+                out << "<hr";
+                source_attrs(out, block);
+                out << ">\n";
                 break;
             case BlockContext::PageBreak:
-                out << "<div style=\"page-break-after: always;\"></div>\n";
+                out << "<div";
+                source_attrs(out, block);
+                out << " style=\"page-break-after: always;\"></div>\n";
                 break;
-            default:
-                // Recurse into compound children
+            default: {
+                // An open block has no native wrapper. Only add one when it
+                // carries its own source range, separate from its children.
+                const bool wrap = block.context() == BlockContext::Open && mapped(block);
+                if (wrap) {
+                    out << "<div";
+                    block_classes(out, block, "openblock");
+                    emit_id_attr(block, out);
+                    out << ">\n";
+                }
                 for (const auto& child : block.blocks()) {
                     convert_block(*child, doc, out);
                 }
+                if (wrap) { out << "</div>\n"; }
                 break;
+            }
         }
     }
 
     // ── Section ───────────────────────────────────────────────────────────────
 
+    void convert_heading(const Block& block, const Document& doc, OutputBuffer& out,
+                         int depth, const std::string& title, std::string_view number = {}) const {
+        const bool override_id = options_ && options_->heading_id;
+        const std::string custom_id = override_id ? options_->heading_id(block) : std::string{};
+        const std::string& id = override_id ? custom_id : block.id();
+        out << "<h" << depth;
+        if (!id.empty()) {
+            out << " id=\"";
+            attribute(out, id);
+            out << '"';
+        }
+        source_attrs(out, block);
+        out << '>';
+        if (!number.empty()) { out << "<span class=\"sectnum\">" << number << "</span> "; }
+        out << subs(title, doc, block);
+        if (!id.empty() && options_ && options_->heading_anchor) {
+            out << options_->heading_anchor(id);
+        }
+        out << "</h" << depth << ">\n";
+    }
+
     void convert_section(const Section& sect, const Document& doc,
                          OutputBuffer& out) const {
-        int level = sect.level();  // 0 = document title level, 1 = h2, …
-        // level 1 (==) → class="sect1", <h2>
-        // level 2 (===) → class="sect2", <h3>
-        // etc.
-        int depth = level;
-        std::string tag = "h" + std::to_string(std::min(level + 1, 6));
-
-        // CSS class: use sectname for special sections, otherwise "sectN"
-        std::string css;
+        const int level = sect.level();  // 0 = document title level, 1 = h2, …
+        out << "<div class=\"";
         if (sect.special() && !sect.sectname().empty()) {
-            css = sect.sectname();
+            attribute(out, sect.sectname());
         } else {
-            css = "sect" + std::to_string(depth);
+            out << "sect" << level;
         }
-
-        out << "<div class=\"" << css << "\">\n";
-
-        const std::string& id = sect.id();
-
-        // Build title text with optional section number prefix
-        std::string title_html;
-        if (sect.numbered() && !sect.sectnum_string().empty()) {
-            title_html = "<span class=\"sectnum\">"
-                       + sect.sectnum_string()
-                       + "</span> "
-                       + subs(sect.title(), doc);
-        } else {
-            title_html = subs(sect.title(), doc);
-        }
-
-        if (!id.empty()) {
-            out << "<" << tag << " id=\"" << id << "\">"
-                << title_html
-                << "</" << tag << ">\n";
-        } else {
-            out << "<" << tag << ">"
-                << title_html
-                << "</" << tag << ">\n";
-        }
+        out << "\">\n";
+        convert_heading(sect, doc, out, std::min(level + 1, 6), sect.title(),
+                        sect.numbered() ? std::string_view(sect.sectnum_string()) : std::string_view{});
 
         out << "<div class=\"sectionbody\">\n";
         for (const auto& child : sect.blocks()) {
@@ -565,29 +644,17 @@ private:
         out << "</div>\n";  // sect<N>
     }
 
-    // ── Helper: emit an optional id="..." attribute ────────────────────────────
-
-    static void emit_id_attr(const Block& block, OutputBuffer& out) {
-        const std::string& id = block.id();
-        if (!id.empty()) { out << " id=\"" << id << "\""; }
-    }
-
     // ── Paragraph ─────────────────────────────────────────────────────────────
 
     void convert_paragraph(const Block& block, const Document& doc,
                            OutputBuffer& out) const {
-        std::string role = block.role();
-        out << "<div class=\"paragraph";
-        if (!role.empty()) { out << " " << role; }
-        out << "\"";
+        out << "<div";
+        block_classes(out, block, "paragraph", block.role());
         emit_id_attr(block, out);
         out << ">\n";
 
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
-
-        out << "<p>" << subs(block.source(), doc) << "</p>\n";
+        convert_title(block, doc, out);
+        out << "<p>" << subs(block.source(), doc, block) << "</p>\n";
         out << "</div>\n";
     }
 
@@ -595,52 +662,40 @@ private:
 
     void convert_listing(const Block& block, const Document& doc,
                          OutputBuffer& out) const {
-        const std::string& style = block.style();
         // Language: explicit "language" attr takes precedence, then the second
         // positional attribute (set by [source,<lang>] block attribute lines).
         const std::string& lang_explicit = block.attr("language");
         const std::string& lang_pos2     = block.attr("2");
         const std::string& language = lang_explicit.empty() ? lang_pos2 : lang_explicit;
-        bool is_source = (style == "source") || !language.empty();
 
         out << "<div class=\"listingblock\"";
         emit_id_attr(block, out);
         out << ">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
+        convert_title(block, doc, out);
         out << "<div class=\"content\">\n";
 
-        if (is_source && !language.empty()) {
-#ifdef ASCIIQUACK_USE_ULIGHT
-            // Attempt syntax highlighting via µlight.  On success the returned
-            // HTML already contains &lt;/&gt; escaping, so we run callout
-            // substitution directly on it.  On failure (language unknown to
-            // µlight) we fall through to the plain-verbatim path below.
-            std::string hl = highlight_with_ulight(block.source(), language);
-            if (!hl.empty()) {
-                std::string src_html = substitute_callouts(hl, block.id());
-                out << "<pre class=\"highlight\"><code class=\"language-" << language
-                    << "\" data-lang=\"" << language << "\">"
-                    << src_html
-                    << "</code></pre>\n";
-                out << "</div>\n";  // content
-                out << "</div>\n";  // listingblock
-                return;
-            }
-#endif  // ASCIIQUACK_USE_ULIGHT
-            // Fallback: plain verbatim with HTML escaping (no syntax colours).
-            std::string escaped  = verbatim(block.source());
-            std::string src_html = substitute_callouts(escaped, block.id());
-            out << "<pre class=\"highlight\"><code class=\"language-" << language
-                << "\" data-lang=\"" << language << "\">"
-                << src_html
-                << "</code></pre>\n";
+        if (options_ && options_->listing) {
+            out << options_->listing(block, language) << '\n';
         } else {
-            // Apply verbatim escaping, then callout substitution
-            std::string escaped  = verbatim(block.source());
-            std::string src_html = substitute_callouts(escaped, block.id());
-            out << "<pre>" << src_html << "</pre>\n";
+            std::string escaped;
+#ifdef ASCIIQUACK_USE_ULIGHT
+            if (!language.empty()) { escaped = highlight_with_ulight(block.source(), language); }
+#endif  // ASCIIQUACK_USE_ULIGHT
+            if (escaped.empty()) { escaped = verbatim(block.source()); }
+            out << "<pre";
+            if (!language.empty()) { out << " class=\"highlight"; }
+            source_attrs(out, block, !language.empty());
+            out << '>';
+            if (!language.empty()) {
+                out << "<code class=\"language-";
+                attribute(out, language);
+                out << "\" data-lang=\"";
+                attribute(out, language);
+                out << "\">";
+            }
+            out << substitute_callouts(escaped, block.id());
+            if (!language.empty()) { out << "</code>"; }
+            out << "</pre>\n";
         }
 
         out << "</div>\n";  // content
@@ -654,11 +709,10 @@ private:
         out << "<div class=\"literalblock\"";
         emit_id_attr(block, out);
         out << ">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
-        out << "<div class=\"content\">\n"
-            << "<pre>" << verbatim(block.source()) << "</pre>\n"
+        convert_title(block, doc, out);
+        out << "<div class=\"content\">\n<pre";
+        source_attrs(out, block);
+        out << '>' << verbatim(block.source()) << "</pre>\n"
             << "</div>\n"
             << "</div>\n";
     }
@@ -667,13 +721,14 @@ private:
 
     void convert_example(const Block& block, const Document& doc,
                          OutputBuffer& out) const {
-        out << "<div class=\"exampleblock\"";
+        out << "<div";
+        block_classes(out, block, "exampleblock");
         emit_id_attr(block, out);
         out << ">\n";
         if (block.has_title()) {
             int n = ++counters_["example"];
             out << "<div class=\"title\">Example " << n << ". "
-                << subs(block.title(), doc) << "</div>\n";
+                << subs(block.title(), doc, block) << "</div>\n";
         }
         out << "<div class=\"content\">\n";
         for (const auto& child : block.blocks()) {
@@ -696,17 +751,16 @@ private:
                                          ? block.attr("citetitle")
                                          : block.attr("3");
 
-        out << "<div class=\"" << (verse ? "verseblock" : "quoteblock") << "\"";
+        out << "<div";
+        block_classes(out, block, verse ? "verseblock" : "quoteblock");
         emit_id_attr(block, out);
         out << ">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
+        convert_title(block, doc, out);
 
         out << "<blockquote>\n";
 
         if (verse) {
-            out << "<pre class=\"content\">" << subs(block.source(), doc) << "</pre>\n";
+            out << "<pre class=\"content\">" << subs(block.source(), doc, block) << "</pre>\n";
         } else {
             for (const auto& child : block.blocks()) {
                 convert_block(*child, doc, out);
@@ -718,11 +772,11 @@ private:
         if (!attribution.empty() || !citetitle.empty()) {
             out << "<div class=\"attribution\">\n";
             if (!attribution.empty()) {
-                out << "&#8212; " << subs(attribution, doc);
+                out << "&#8212; " << subs(attribution, doc, block);
             }
             if (!citetitle.empty()) {
                 if (!attribution.empty()) { out << "<br>\n"; }
-                out << "<cite>" << subs(citetitle, doc) << "</cite>";
+                out << "<cite>" << subs(citetitle, doc, block) << "</cite>";
             }
             out << "\n</div>\n";
         }
@@ -733,13 +787,12 @@ private:
 
     void convert_sidebar(const Block& block, const Document& doc,
                          OutputBuffer& out) const {
-        out << "<div class=\"sidebarblock\"";
+        out << "<div";
+        block_classes(out, block, "sidebarblock");
         emit_id_attr(block, out);
         out << ">\n"
             << "<div class=\"content\">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
+        convert_title(block, doc, out);
         for (const auto& child : block.blocks()) {
             convert_block(*child, doc, out);
         }
@@ -791,19 +844,20 @@ private:
             else                             { caption = "Note"; }
         }
 
-        out << "<div class=\"admonitionblock " << name << "\">\n"
+        out << "<div";
+        block_classes(out, block, "admonitionblock", name);
+        if (options_) { emit_id_attr(block, out); }
+        out << ">\n"
             << "<table><tr>\n"
             << "<td class=\"icon\">\n"
             << "<div class=\"title\">" << sub_specialchars(caption) << "</div>\n"
             << "</td>\n"
             << "<td class=\"content\">\n";
 
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
+        convert_title(block, doc, out);
 
         if (block.content_model() == ContentModel::Simple) {
-            out << subs(block.source(), doc) << "\n";
+            out << subs(block.source(), doc, block) << "\n";
         } else {
             for (const auto& child : block.blocks()) {
                 convert_block(*child, doc, out);
@@ -819,21 +873,17 @@ private:
 
     void convert_ulist(const List& list, const Document& doc,
                        OutputBuffer& out) const {
-        const std::string& role  = list.role();
-        const std::string& style = list.style();  // checklist, etc.
-
-        out << "<div class=\"ulist";
-        if (!style.empty()) { out << " " << style; }
-        if (!role.empty())  { out << " " << role; }
-        out << "\">\n";
-
-        if (list.has_title()) {
-            out << "<div class=\"title\">" << subs(list.title(), doc) << "</div>\n";
-        }
+        out << "<div";
+        block_classes(out, list, "ulist", list.style(), list.role());
+        if (options_) { emit_id_attr(list, out); }
+        out << ">\n";
+        convert_title(list, doc, out);
 
         out << "<ul>\n";
         for (const auto& item : list.items()) {
-            out << "<li>\n<p>" << subs(item->source(), doc) << "</p>\n";
+            out << "<li";
+            source_attrs(out, *item);
+            out << ">\n<p>" << subs(item->source(), doc, *item) << "</p>\n";
             // Sub-list
             for (const auto& child : item->blocks()) {
                 convert_block(*child, doc, out);
@@ -858,22 +908,25 @@ private:
             case OrderedListStyle::UpperRoman: style_class = "upperroman"; break;
         }
 
-        const std::string& role = list.role();
-        out << "<div class=\"olist " << style_class;
-        if (!role.empty()) { out << " " << role; }
-        out << "\">\n";
-
-        if (list.has_title()) {
-            out << "<div class=\"title\">" << subs(list.title(), doc) << "</div>\n";
-        }
+        out << "<div";
+        block_classes(out, list, "olist", style_class, list.role());
+        if (options_) { emit_id_attr(list, out); }
+        out << ">\n";
+        convert_title(list, doc, out);
 
         // start= attribute sets the starting number
         const std::string& start_attr = list.attr("start");
         out << "<ol class=\"" << style_class << "\"";
-        if (!start_attr.empty()) { out << " start=\"" << start_attr << "\""; }
+        if (!start_attr.empty()) {
+            out << " start=\"";
+            attribute(out, start_attr);
+            out << '"';
+        }
         out << ">\n";
         for (const auto& item : list.items()) {
-            out << "<li>\n<p>" << subs(item->source(), doc) << "</p>\n";
+            out << "<li";
+            source_attrs(out, *item);
+            out << ">\n<p>" << subs(item->source(), doc, *item) << "</p>\n";
             for (const auto& child : item->blocks()) {
                 convert_block(*child, doc, out);
             }
@@ -900,21 +953,24 @@ private:
         }
         if (!has_visible) { return; }
 
-        out << "<div class=\"dlist\">\n";
-        if (list.has_title()) {
-            out << "<div class=\"title\">" << subs(list.title(), doc) << "</div>\n";
-        }
+        out << "<div";
+        block_classes(out, list, "dlist");
+        if (options_) { emit_id_attr(list, out); }
+        out << ">\n";
+        convert_title(list, doc, out);
         out << "<dl>\n";
         for (const auto& item : list.items()) {
             // Skip completely empty items (empty term + no body)
             if (item->term().empty() && item->source().empty() && item->blocks().empty()) {
                 continue;
             }
-            out << "<dt class=\"hdlist1\">" << subs(item->term(), doc) << "</dt>\n";
+            out << "<dt";
+            block_classes(out, *item, "hdlist1");
+            out << '>' << subs(item->term(), doc, *item) << "</dt>\n";
             if (!item->source().empty() || !item->blocks().empty()) {
                 out << "<dd>\n";
                 if (!item->source().empty()) {
-                    out << "<p>" << subs(item->source(), doc) << "</p>\n";
+                    out << "<p>" << subs(item->source(), doc, *item) << "</p>\n";
                 }
                 for (const auto& child : item->blocks()) {
                     convert_block(*child, doc, out);
@@ -932,14 +988,19 @@ private:
 
     void convert_colist(const List& list, const Document& doc,
                         OutputBuffer& out) const {
-        out << "<div class=\"colist arabic\">\n";
+        out << "<div";
+        block_classes(out, list, "colist arabic");
+        if (options_) { emit_id_attr(list, out); }
+        out << ">\n";
         out << "<ol>\n";
         int n = 1;
         for (const auto& item : list.items()) {
-            out << "<li>\n";
+            out << "<li";
+            source_attrs(out, *item);
+            out << ">\n";
             // Emit the callout badge number
             out << "<span class=\"conum\">(" << n << ")</span> ";
-            out << "<p>" << subs(item->source(), doc) << "</p>\n";
+            out << "<p>" << subs(item->source(), doc, *item) << "</p>\n";
             out << "</li>\n";
             ++n;
         }
@@ -951,16 +1012,15 @@ private:
 
     void convert_table(const Table& table, const Document& doc,
                        OutputBuffer& out) const {
-        const std::string& role = table.role();
-
-        out << "<table class=\"tableblock frame-all grid-all stretch";
-        if (!role.empty()) { out << " " << role; }
-        out << "\">\n";
+        out << "<table";
+        block_classes(out, table, "tableblock frame-all grid-all stretch", table.role());
+        if (options_) { emit_id_attr(table, out); }
+        out << ">\n";
 
         if (table.has_title()) {
             int n = ++counters_["table"];
             out << "<caption class=\"title\">Table " << n << ". "
-                << subs(table.title(), doc) << "</caption>\n";
+                << subs(table.title(), doc, table) << "</caption>\n";
         }
 
         // Colgroup
@@ -1020,9 +1080,11 @@ private:
                     const char* tag = head || style == "h" ? "th" : "td";
                     const int cs = cell->colspan();
                     const int rs = cell->rowspan();
-                    out << "<" << tag << " class=\"tableblock halign-"
-                        << (halign.empty() ? "left" : halign.c_str()) << " valign-"
-                        << (valign.empty() ? "top" : valign.c_str()) << "\"";
+                    out << "<" << tag << " class=\"tableblock halign-";
+                    attribute(out, halign.empty() ? "left" : halign.c_str());
+                    out << " valign-";
+                    attribute(out, valign.empty() ? "top" : valign.c_str());
+                    source_attrs(out, *cell, true);
                     if (cs > 1) { out << " colspan=\"" << cs << "\""; }
                     if (rs > 1) { out << " rowspan=\"" << rs << "\""; }
                     out << ">";
@@ -1034,7 +1096,11 @@ private:
                         const char* wrap = style == "s" ? "strong" : style == "e" ? "em" :
                                            style == "m" ? "code" : nullptr;
                         if (wrap) { out << "<" << wrap << ">"; }
-                        out << subs(cell->source(), doc);
+                        if (inline_hooks_ && style == "m") {
+                            out << sub_specialchars(cell->source());
+                        } else {
+                            out << subs(cell->source(), doc, *cell);
+                        }
                         if (wrap) { out << "</" << wrap << ">"; }
                         if (!head) { out << "</p>"; }
                     }
@@ -1067,27 +1133,41 @@ private:
                        OutputBuffer& out) const {
         const std::string& target = block.attr("target");
         const std::string& alt    = block.attr("alt");
-        const std::string& width  = block.attr("width");
-        const std::string& height = block.attr("height");
-        const std::string& role   = block.role();
+        const auto& width = block.attr("width");
+        const auto& height = block.attr("height");
 
-        out << "<div class=\"imageblock";
-        if (!role.empty()) { out << " " << role; }
-        out << "\">\n"
-            << "<div class=\"content\">\n"
-            << "<img src=\"" << target << "\" alt=\"" << sub_specialchars(alt) << "\"";
-
-        if (!width.empty())  { out << " width=\""  << width  << "\""; }
-        if (!height.empty()) { out << " height=\"" << height << "\""; }
+        out << "<div";
+        block_classes(out, block, "imageblock", block.role());
+        if (options_) { emit_id_attr(block, out); }
+        out << ">\n<div class=\"content\">\n<img src=\"";
+        if (inline_hooks_ && inline_hooks_->destination) {
+            attribute(out, inline_hooks_->destination(InlineKind::Image, target, source_line(block)));
+        } else {
+            attribute(out, target);
+        }
+        out << "\" alt=\"" << (options_ ? escape_html_attribute(alt) : sub_specialchars(alt)) << '"';
+        emit_dimensions(out, options_ && width.empty() ? block.attr("2") : width,
+                        options_ && height.empty() ? block.attr("3") : height);
 
         out << ">\n"
             << "</div>\n";
 
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
+        convert_title(block, doc, out);
 
         out << "</div>\n";
+    }
+
+    void emit_dimensions(OutputBuffer& out, const std::string& width, const std::string& height) const {
+        if (!width.empty()) {
+            out << " width=\"";
+            attribute(out, width);
+            out << '"';
+        }
+        if (!height.empty()) {
+            out << " height=\"";
+            attribute(out, height);
+            out << '"';
+        }
     }
 
     // ── Video block ────────────────────────────────────────────────────────────
@@ -1097,18 +1177,14 @@ private:
         const std::string& target = block.attr("target");
         const std::string& width  = block.attr("width");
         const std::string& height = block.attr("height");
-        const std::string& role   = block.role();
-
-        out << "<div class=\"videoblock";
-        if (!role.empty()) { out << " " << role; }
-        out << "\">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
-        out << "<div class=\"content\">\n"
-            << "<video src=\"" << sub_specialchars(target) << "\"";
-        if (!width.empty())  { out << " width=\""  << width  << "\""; }
-        if (!height.empty()) { out << " height=\"" << height << "\""; }
+        out << "<div";
+        block_classes(out, block, "videoblock", block.role());
+        if (options_) { emit_id_attr(block, out); }
+        out << ">\n";
+        convert_title(block, doc, out);
+        out << "<div class=\"content\">\n<video src=\""
+            << (options_ ? escape_html_attribute(target) : sub_specialchars(target)) << '"';
+        emit_dimensions(out, width, height);
         if (block.has_attr("autoplay")) { out << " autoplay"; }
         if (block.has_attr("loop"))     { out << " loop"; }
         if (block.has_attr("nocontrols")) {
@@ -1126,16 +1202,13 @@ private:
     void convert_audio(const Block& block, const Document& doc,
                        OutputBuffer& out) const {
         const std::string& target = block.attr("target");
-        const std::string& role   = block.role();
-
-        out << "<div class=\"audioblock";
-        if (!role.empty()) { out << " " << role; }
-        out << "\">\n";
-        if (block.has_title()) {
-            out << "<div class=\"title\">" << subs(block.title(), doc) << "</div>\n";
-        }
-        out << "<div class=\"content\">\n"
-            << "<audio src=\"" << sub_specialchars(target) << "\"";
+        out << "<div";
+        block_classes(out, block, "audioblock", block.role());
+        if (options_) { emit_id_attr(block, out); }
+        out << ">\n";
+        convert_title(block, doc, out);
+        out << "<div class=\"content\">\n<audio src=\""
+            << (options_ ? escape_html_attribute(target) : sub_specialchars(target)) << '"';
         if (block.has_attr("autoplay")) { out << " autoplay"; }
         if (block.has_attr("loop"))     { out << " loop"; }
         if (!block.has_attr("nocontrols")) { out << " controls"; }
@@ -1159,9 +1232,11 @@ private:
             out << "<div class=\"footnote\" id=\"_footnotedef_"
                 << fn.number << "\">\n"
                 << "<a href=\"#_footnoteref_" << fn.number << "\">"
-                << fn.number << "</a>. "
-                << subs(fn.text, doc)
-                << "\n</div>\n";
+                << fn.number << "</a>. ";
+            // Hooked inline processing has already rendered these definitions.
+            if (inline_hooks_) { out << fn.text; }
+            else { out << subs(fn.text, doc, doc); }
+            out << "\n</div>\n";
         }
         out << "</div>\n";
     }
@@ -1172,8 +1247,8 @@ private:
     /// text with styled callout badges.  Each callout gets an anchor so the
     /// Scan @p escaped_source for callout markers &lt;N&gt; and replace each
     /// with an HTML anchor badge.  No regex needed.
-    static std::string substitute_callouts(const std::string& escaped_source,
-                                           const std::string& block_id)
+    std::string substitute_callouts(const std::string& escaped_source,
+                                    const std::string& block_id) const
     {
         std::string result;
         result.reserve(escaped_source.size());
@@ -1197,7 +1272,8 @@ private:
                     const std::string& mid = block_id.empty() ? num : block_id + "-" + num;
                     result.reserve(result.size() + 28 + mid.size() + num.size());
                     result += "<b id=\"CO";
-                    result += mid;
+                    if (options_ && !block_id.empty()) { result += escape_html_attribute(mid); }
+                    else { result += mid; }
                     result += "\" class=\"conum\">(";
                     result += num;
                     result += ")</b>";
@@ -1269,16 +1345,15 @@ private:
             try { level = std::stoi(lv_str); } catch (...) {}
         }
         std::string tag = "h" + std::to_string(std::min(level + 1, 6));
-        const std::string& id = block.id();
-
-        out << "<" << tag << " class=\"discrete\"";
-        if (!id.empty()) { out << " id=\"" << id << "\""; }
-        out << ">" << subs(block.source(), doc) << "</" << tag << ">\n";
+        out << '<' << tag;
+        block_classes(out, block, "discrete");
+        emit_id_attr(block, out);
+        out << '>' << subs(block.source(), doc, block) << "</" << tag << ">\n";
     }
 
     // ── Table of Contents ──────────────────────────────────────────────────────
 
-    void convert_toc(const Document& doc, OutputBuffer& out) const {
+    void convert_toc(const Document& doc, OutputBuffer& out, const Block* owner = nullptr) const {
         const auto& entries = doc.toc_entries();
         if (entries.empty()) { return; }
 
@@ -1289,7 +1364,10 @@ private:
 
         std::string toc_title = doc.attr("toc-title", "Table of Contents");
 
-        out << "<div id=\"toc\" class=\"toc\">\n"
+        out << "<div id=\"toc\" class=\"toc";
+        if (owner) { source_attrs(out, *owner, true); }
+        else { out << '"'; }
+        out << ">\n"
             << "<div id=\"toctitle\">" << sub_specialchars(toc_title) << "</div>\n";
 
         // We maintain a stack of open list levels.
@@ -1299,7 +1377,8 @@ private:
         std::array<bool, MAX_LEVEL> open_li{};
         std::size_t list_depth = 0;  // deepest open <ul> level
 
-        for (const auto& entry : entries) {
+        for (std::size_t index = 0; index < entries.size(); ++index) {
+            const auto& entry = entries[index];
             if (entry.level < 1 || entry.level > toclevels) { continue; }
             auto lv = static_cast<std::size_t>(entry.level);
 
@@ -1331,7 +1410,10 @@ private:
             if (!entry.sectnum.empty()) {
                 title_text = entry.sectnum + " " + title_text;
             }
-            out << "<li><a href=\"#" << entry.id << "\">"
+            out << "<li><a href=\"#";
+            if (options_ && options_->toc_id) { attribute(out, options_->toc_id(entry, index)); }
+            else { attribute(out, entry.id); }
+            out << "\">"
                 << sub_specialchars(title_text)
                 << "</a>";
             if (lv < MAX_LEVEL) { open_li[lv] = true; }
@@ -1430,6 +1512,26 @@ private:
             + ulight_highlight_css()
 #endif
             ;
+    }
+};
+
+} // namespace detail
+
+/// Each conversion owns its counters and footnotes. Options are borrowed only
+/// for the duration of the call, including when a callback starts another render.
+class Html5Converter {
+public:
+    [[nodiscard]] std::string convert(const Document& doc) const {
+        return detail::Html5Conversion(nullptr).convert(doc);
+    }
+
+    [[nodiscard]] std::string convert(const Document& doc, const Html5Options& options) const {
+        if (!options.include_title && !options.source_positions && !options.heading_id &&
+            !options.heading_anchor && !options.toc_id && !options.listing && !options.math &&
+            !options.inline_hooks.destination && !options.inline_hooks.math) {
+            return convert(doc);
+        }
+        return detail::Html5Conversion(&options).convert(doc);
     }
 };
 

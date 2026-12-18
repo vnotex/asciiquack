@@ -140,6 +140,18 @@ inline std::optional<InlineSpan> quote_at(View text, sz i, char prev)
     return {};
 }
 
+inline View quote_tag(char marker)
+{
+    switch (marker) {
+        case '*': return "strong";
+        case '_': return "em";
+        case '#': return "mark";
+        case '^': return "sup";
+        case '~': return "sub";
+        default:  return "code";
+    }
+}
+
 inline void append_quotes(std::string& out, View text)
 {
     for (sz i = 0; i < text.size(); ) {
@@ -148,15 +160,7 @@ inline void append_quotes(std::string& out, View text)
             out += text[i++];
             continue;
         }
-        View tag;
-        switch (text[i]) {
-            case '*': tag = "strong"; break;
-            case '_': tag = "em"; break;
-            case '#': tag = "mark"; break;
-            case '^': tag = "sup"; break;
-            case '~': tag = "sub"; break;
-            default:  tag = "code"; break;
-        }
+        const View tag = quote_tag(text[i]);
         out += '<'; out += tag; out += '>';
         const View body = text.substr(span->body_start, span->body_end - span->body_start);
         if (text[i] == '+') out += body;
@@ -305,6 +309,28 @@ inline std::optional<InlineSpan> span_at(View line, sz i)
     return quote_at(line, i, prev);
 }
 
+// Rendering also needs the regions that the source map deliberately skips.
+// Advance over an escaped macro as a unit, including its URL and label.
+struct SourceToken {
+    sz end;
+    std::optional<InlineSpan> span;
+    bool escaped;
+    bool passthrough;
+};
+
+inline SourceToken source_token(View text, sz i)
+{
+    const bool escaped = text[i] == '\\';
+    if (escaped && ++i == text.size()) return {i, {}, true, false};
+    const sz end = passthrough_end(text, i);
+    if (end != View::npos) return {end, {}, escaped, true};
+    const auto span = span_at(text, i);
+    // A backslash only owns a recognized construct. In particular, a literal
+    // backslash must not swallow the next macro's escape character.
+    if (escaped && !span) return {i, {}, false, false};
+    return {span ? span->end : i + 1, span, escaped, false};
+}
+
 } // namespace inline_detail
 
 /// Apply inline quote substitutions after special-character substitution.
@@ -323,17 +349,9 @@ inline std::optional<InlineSpan> span_at(View line, sz i)
 {
     std::vector<InlineSpan> spans;
     for (std::size_t i = 0; i < line.size(); ) {
-        const bool escaped = line[i] == '\\';
-        if (escaped && ++i == line.size()) break;
-        const auto end = inline_detail::passthrough_end(line, i);
-        if (end != std::string_view::npos) {
-            i = end;
-        } else if (const auto span = inline_detail::span_at(line, i)) {
-            if (!escaped) spans.push_back(*span);
-            i = span->end;
-        } else {
-            ++i;
-        }
+        const auto token = inline_detail::source_token(line, i);
+        if (token.span && !token.escaped) spans.push_back(*token.span);
+        i = token.end;
     }
     return spans;
 }

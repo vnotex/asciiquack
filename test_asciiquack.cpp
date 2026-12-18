@@ -35,6 +35,7 @@ extern "C" {
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -985,6 +986,281 @@ static void test_html5_embedded() {
     EXPECT_NOT_CONTAINS(out, "<!DOCTYPE html>");
     EXPECT_NOT_CONTAINS(out, "<html");
     EXPECT_CONTAINS(out, "<div class=\"paragraph\">");
+    end_test();
+}
+
+// Match both ends on the same opening tag without prescribing attribute order.
+static std::string_view source_tag(std::string_view out, int first, int last) {
+    const auto start = "data-source-line=\"" + std::to_string(first) + "\"";
+    const auto end = "data-source-line-end=\"" + std::to_string(last) + "\"";
+    for (auto pos = out.find(start); pos != out.npos; pos = out.find(start, pos + start.size())) {
+        const auto left = out.rfind('<', pos);
+        if (left == out.npos) { continue; }
+        const auto tag = out.substr(left, out.find('>', pos) - left);
+        const auto cls = tag.find("class=\"");
+        if (tag.find(end) == tag.npos || cls == tag.npos) { continue; }
+        const auto classes = tag.substr(cls + 7, tag.find('"', cls + 7) - (cls + 7));
+        if (classes.find("source-line") != classes.npos) { return tag; }
+    }
+    return {};
+}
+
+static void test_html5_heading_hooks() {
+    begin_test("html5: embedded heading IDs, anchors and filtered TOC ordinals");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    parse.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "= *Guide* link:cover[Top]\n:toc:\n:toclevels: 1\n:sectnums:\n\n"
+        "== Start\n\nBody.\n\n=== Child\n\n== End\n", parse);
+    const Html5Converter converter;
+    const auto plain = converter.convert(*doc);
+    EXPECT_NOT_CONTAINS(plain, "<h1");
+    EXPECT_NOT_CONTAINS(plain, "data-source-line");
+    EXPECT_CONTAINS(plain, "id=\"_start\"");
+
+    Html5Options options;
+    options.include_title = true;
+    options.source_positions = true;
+    const std::string first_id = "one&\"";
+    options.heading_id = [&](const Block& block) {
+        if (&block == doc.get()) { return std::string("cover"); }
+        return block.title() == "Start" ? first_id : block.id();
+    };
+    std::vector<std::string> anchors;
+    options.heading_anchor = [&](const std::string& id) {
+        anchors.push_back(id);
+        return "<a class=\"jump\"></a>";
+    };
+    std::vector<std::size_t> ordinals;
+    options.toc_id = [&](const TocEntry& entry, std::size_t index) {
+        ordinals.push_back(index);
+        EXPECT_EQ(entry.title, index == 0 ? "Start" : "End");
+        return index == 0 ? first_id : entry.id;
+    };
+    options.inline_hooks.destination = [](InlineKind kind, const std::string& raw, int line) {
+        EXPECT(kind == InlineKind::Link);
+        EXPECT_EQ(raw, "cover");
+        EXPECT_EQ(line, 0);
+        return "cover.html";
+    };
+    const auto out = converter.convert(*doc, options);
+    EXPECT_CONTAINS(source_tag(out, 0, 0), "<h1");
+    EXPECT_CONTAINS(source_tag(out, 0, 0), "id=\"cover\"");
+    EXPECT_CONTAINS(out, "<strong>Guide</strong>");
+    EXPECT_CONTAINS(out, "href=\"cover.html\"");
+    EXPECT_CONTAINS(source_tag(out, 5, 5), "<h2");
+    EXPECT_CONTAINS(source_tag(out, 5, 5), "id=\"one&amp;&quot;\"");
+    EXPECT_CONTAINS(out, "href=\"#one&amp;&quot;\"");
+    EXPECT_CONTAINS(out, "href=\"#_end\"");
+    EXPECT_NOT_CONTAINS(out, "href=\"#_child\"");
+    EXPECT_CONTAINS(out, "class=\"sectnum\"");
+    EXPECT_CONTAINS(out, "<a class=\"jump\"></a>");
+    EXPECT((anchors == std::vector<std::string>{"cover", first_id, "_child", "_end"}));
+    EXPECT((ordinals == std::vector<std::size_t>{0, 2}));
+    EXPECT_EQ(converter.convert(*doc), plain);
+    end_test();
+}
+
+static void test_html5_source_positions() {
+    begin_test("html5: mapped list items, table cells and raw image destinations");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    parse.attributes["dir"] = "photos";
+    parse.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "* First\nlink:item[Item]\n* Second\n\n"
+        "[cols=\"2*\"]\n|===\n|Cell\nlink:cell[Cell]\n|Other\n|===\n\n"
+        "image::{dir}/p.png[Map & key,width=42,height=27]\n", parse);
+    Html5Options options;
+    options.source_positions = true;
+    std::vector<std::pair<std::string, int>> calls;
+    options.inline_hooks.destination = [&](InlineKind kind, const std::string& raw, int line) {
+        calls.emplace_back(raw, line);
+        EXPECT(kind == (raw == "{dir}/p.png" ? InlineKind::Image : InlineKind::Link));
+        return raw == "{dir}/p.png" ? std::string("path&\"<p>") : raw;
+    };
+    const auto out = Html5Converter{}.convert(*doc, options);
+    EXPECT_CONTAINS(source_tag(out, 0, 2), "ulist");
+    EXPECT_CONTAINS(source_tag(out, 0, 1), "<li");
+    EXPECT_CONTAINS(source_tag(out, 2, 2), "<li");
+    EXPECT_CONTAINS(source_tag(out, 5, 9), "<table");
+    EXPECT_CONTAINS(source_tag(out, 6, 7), "<td");
+    EXPECT_CONTAINS(source_tag(out, 8, 8), "tableblock");
+    EXPECT_CONTAINS(source_tag(out, 11, 11), "imageblock");
+    EXPECT_CONTAINS(out, "src=\"path&amp;&quot;&lt;p&gt;\"");
+    EXPECT_CONTAINS(out, "alt=\"Map &amp; key\"");
+    EXPECT_CONTAINS(out, "width=\"42\"");
+    EXPECT_CONTAINS(out, "height=\"27\"");
+    EXPECT((calls == std::vector<std::pair<std::string, int>>{
+        {"item", 0}, {"cell", 6}, {"{dir}/p.png", 11}}));
+
+    parse.sourcemap = false;
+    const auto unmapped = Parser::parse_string("link:item[Item]\n", parse);
+    calls.clear();
+    const auto fragment = Html5Converter{}.convert(*unmapped, options);
+    EXPECT_NOT_CONTAINS(fragment, "data-source-line");
+    EXPECT(calls.size() == 1 && calls.front().second == -1);
+    end_test();
+}
+
+static void test_html5_inline_hooks() {
+    begin_test("html5: raw inline destinations, safe attributes, labels and footnotes");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    parse.attributes["dir"] = "expanded";
+    const auto doc = Parser::parse_string(
+        "*See link:{dir}/a?x=1&y=2[A & <B>]* image:{dir}/p.png[Icon & key,width=13,height=8]\n\n"
+        "Here [[spot]] <<spot,Back>> xref:spot[Again] https://host/a[Label] https://host/b.\n\n"
+        "Step counter:n.footnote:[*See* link:note[Note] & text] Step counter:n.\n", parse);
+    Html5Options options;
+    std::vector<std::pair<InlineKind, std::string>> calls;
+    options.inline_hooks.destination = [&](InlineKind kind, const std::string& raw, int) {
+        calls.emplace_back(kind, raw);
+        if (kind == InlineKind::Xref) { return std::string("#new"); }
+        if (kind == InlineKind::Image) { return std::string("icon\"&<>"); }
+        return "url/" + raw + "\"";
+    };
+    const auto out = Html5Converter{}.convert(*doc, options);
+    EXPECT((calls == std::vector<std::pair<InlineKind, std::string>>{
+        {InlineKind::Link, "{dir}/a?x=1&y=2"}, {InlineKind::Image, "{dir}/p.png"},
+        {InlineKind::Xref, "spot"}, {InlineKind::Xref, "spot"},
+        {InlineKind::Link, "https://host/a"}, {InlineKind::Link, "https://host/b"},
+        {InlineKind::Link, "note"}}));
+    EXPECT_CONTAINS(out, "<strong>See ");
+    EXPECT_CONTAINS(out, "href=\"url/{dir}/a?x=1&amp;y=2&quot;\"");
+    EXPECT_CONTAINS(out, "A &amp; &lt;B&gt;");
+    EXPECT_CONTAINS(out, "src=\"icon&quot;&amp;&lt;&gt;\"");
+    EXPECT_CONTAINS(out, "alt=\"Icon &amp; key\"");
+    EXPECT_CONTAINS(out, "width=\"13\"");
+    EXPECT_CONTAINS(out, "height=\"8\"");
+    EXPECT_CONTAINS(out, "id=\"spot\"");
+    EXPECT_CONTAINS(out, "href=\"#new\"");
+    EXPECT_CONTAINS(out, "Back</a>");
+    EXPECT_CONTAINS(out, "Again</a>");
+    EXPECT_CONTAINS(out, "Label</a>");
+    EXPECT_CONTAINS(out, "Step 1.");
+    EXPECT_CONTAINS(out, "Step 2.");
+    EXPECT_CONTAINS(out, "href=\"#_footnotedef_1\"");
+    const auto footnotes = out.find("id=\"footnotes\"");
+    EXPECT(footnotes != out.npos);
+    EXPECT(out.find("<strong>See</strong>", footnotes) != out.npos);
+    EXPECT(out.find("href=\"url/note&quot;\"", footnotes) != out.npos);
+    EXPECT_NOT_CONTAINS(out, "&amp;amp;");
+
+    calls.clear();
+    const auto escaped = Parser::parse_string(
+        R"(Before footnote:[See link:note[x\]y] and end\] here] after. \footnote:[literal] \\link:skip[No])",
+        parse);
+    const auto nested = Html5Converter{}.convert(*escaped, options);
+    EXPECT_EQ(calls.size(), std::size_t{1});
+    EXPECT_CONTAINS(nested, "x]y</a> and end] here");
+    EXPECT_CONTAINS(nested, "after. footnote:[literal] \\link:skip[No]");
+    EXPECT_NOT_CONTAINS(nested, "_footnotedef_2");
+    EXPECT(scan_inline_spans(R"(\\link:skip[No] \\stem:[x])").empty());
+    end_test();
+}
+
+static void test_html5_math_and_protected_text() {
+    begin_test("html5: raw math and protected examples are never rescanned");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    parse.attributes["var"] = "expanded";
+    parse.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "Inline stem:[x < y & {var} *z* https://math] latexmath:[\\alpha] asciimath:[a+b]\n\n"
+        "[stem]\n++++\na < b & c\n++++\n\n"
+        "Escaped \\image:no.png[] \\link:https://escaped[no] \\stem:[ignored]\n\n"
+        "`link:code[no] stem:[ignored]` pass:[<b>https://raw</b>] ++https://pass++\n\n"
+        "....\nimage:literal.png[] stem:[ignored]\n....\n\n"
+        "++++\n<i>link:raw[no]</i>\n++++\n", parse);
+    Html5Options options;
+    options.source_positions = true;
+    int destinations = 0;
+    options.inline_hooks.destination = [&](InlineKind, const std::string& raw, int) {
+        ++destinations;
+        return raw;
+    };
+    std::vector<std::pair<std::string, std::string>> formulas;
+    options.inline_hooks.math = [&](const std::string& style, const std::string& body, bool display) {
+        EXPECT(!display);
+        formulas.emplace_back(style, body);
+        return "<eq>link:generated[no]</eq>";
+    };
+    options.math = [](const std::string& style, const std::string& body, bool display) {
+        EXPECT(display);
+        EXPECT_EQ(style, "stem");
+        EXPECT_EQ(body, "a < b & c");
+        return "<eqn>a &lt; b &amp; c</eqn>";
+    };
+    const auto out = Html5Converter{}.convert(*doc, options);
+    EXPECT_EQ(destinations, 0);
+    EXPECT((formulas == std::vector<std::pair<std::string, std::string>>{
+        {"stem", "x < y & {var} *z* https://math"}, {"latexmath", "\\alpha"}, {"asciimath", "a+b"}}));
+    EXPECT_CONTAINS(out, "<eq>link:generated[no]</eq>");
+    EXPECT_CONTAINS(source_tag(out, 3, 5), "stemblock");
+    EXPECT_CONTAINS(out, "<eqn>a &lt; b &amp; c</eqn>");
+    EXPECT_NOT_CONTAINS(out, "a < b & c");
+    EXPECT_NOT_CONTAINS(out, "<a ");
+    EXPECT_NOT_CONTAINS(out, "<img");
+    EXPECT_CONTAINS(out, "stem:[ignored]");
+    EXPECT_CONTAINS(out, "<b>https://raw</b>");
+    EXPECT_CONTAINS(out, "<i>link:raw[no]</i>");
+    end_test();
+}
+
+static void test_html5_listing_hook() {
+    begin_test("html5: listing renderer owns verbatim source and callout handling");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    parse.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "[[sample]]\n.Caption\n[source,ignored,language=Chosen]\n----\n  x < y <1>\n----\n\n"
+        "[source,Diagram]\n----\nlink:node[]\n----\n\n----\nplain\n----\n", parse);
+    const Html5Converter converter;
+    const auto plain = converter.convert(*doc);
+    EXPECT_CONTAINS(plain, "class=\"conum\"");
+    Html5Options options;
+    options.source_positions = true;
+    std::vector<std::pair<std::string, std::string>> calls;
+    options.listing = [&](const Block& block, const std::string& language) {
+        calls.emplace_back(language, block.source());
+        return "<pre><code>" + sub_specialchars(block.source()) + "</code></pre>";
+    };
+    const auto out = converter.convert(*doc, options);
+    EXPECT((calls == std::vector<std::pair<std::string, std::string>>{
+        {"Chosen", "  x < y <1>"}, {"Diagram", "link:node[]"}, {"", "plain"}}));
+    EXPECT_CONTAINS(out, "id=\"sample\"");
+    EXPECT_CONTAINS(out, "Caption");
+    EXPECT_CONTAINS(out, "<pre><code>  x &lt; y &lt;1&gt;</code></pre>");
+    EXPECT_NOT_CONTAINS(out, "class=\"conum\"");
+    EXPECT_NOT_CONTAINS(out, "data-source-line");
+    EXPECT_EQ(converter.convert(*doc), plain);
+    end_test();
+}
+
+static void test_html5_literal_placeholders() {
+    begin_test("html5: literal placeholder bytes cannot replay a resource");
+    using namespace asciiquack;
+    ParseOptions parse;
+    parse.attributes["embedded"] = "";
+    const auto doc = Parser::parse_string(
+        "Literal \x02" "0\x03 and \x02" "1\x03 pass:[<b>raw</b>] link:once[Once]\n", parse);
+    Html5Options options;
+    int calls = 0;
+    options.inline_hooks.destination = [&](InlineKind, const std::string&, int) {
+        ++calls;
+        return "only-once";
+    };
+    const auto out = Html5Converter{}.convert(*doc, options);
+    EXPECT_EQ(calls, 1);
+    EXPECT_CONTAINS(out, "href=\"only-once\"");
+    EXPECT_EQ(out.find("only-once"), out.rfind("only-once"));
     end_test();
 }
 
@@ -7473,6 +7749,12 @@ int main(int argc, char* argv[]) {
     test_html5_inline_monospace();
     test_html5_inline_adjacent_spans();
     test_html5_embedded();
+    test_html5_heading_hooks();
+    test_html5_source_positions();
+    test_html5_inline_hooks();
+    test_html5_math_and_protected_text();
+    test_html5_listing_hook();
+    test_html5_literal_placeholders();
     test_html5_horizontal_rule();
     test_html5_attribute_ref();
     test_html5_image();
