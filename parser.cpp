@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -2067,147 +2068,94 @@ std::shared_ptr<List> Parser::parse_list(
 //   ^|text           – centre-aligned
 //   a|text           – AsciiDoc-style cell
 //
-// The cell spec is ONLY recognised when it occupies the entire space between
-// the previous pipe (or start of line) and the current pipe with no other
-// intervening content.  This prevents literal '+', digits, or style letters
-// in cell content from being mistaken for specs.
+// A non-initial spec must be separated from the previous cell's content
+// by whitespace. In particular, |a|b contains two ordinary cells.
 
-namespace {  // anonymous – file-local helpers
+namespace {
 
-// Describes one cell boundary found in a table row line.
-struct CellBound {
-    std::size_t spec_start;  ///< Start of the cell spec (== pipe_pos if no spec)
-    std::size_t pipe_pos;    ///< Position of the '|' separator
-    int colspan  = 1;
-    int rowspan  = 1;
-};
+constexpr std::size_t max_table_span = 4096;
+constexpr std::string_view table_styles = "ademhls";
 
-// Scan `line` for all unescaped '|' separators starting at `start`.
-// For each '|', check if the region between the previous pipe's content-end
-// and this pipe is a valid cell spec.  Populate and return a list of
-// CellBound entries in left-to-right order.
-static std::vector<CellBound> split_table_row_cells(
-        const std::string& line, std::size_t start = 0)
-{
-    std::vector<CellBound> bounds;
-    const std::size_t len = line.size();
-
-    for (std::size_t i = start; i < len; ++i) {
-        if (line[i] != '|') { continue; }
-
-        CellBound b;
-        b.pipe_pos = i;
-        b.colspan  = 1;
-        b.rowspan  = 1;
-
-        // The "available region" for a cell spec begins just after the
-        // previous pipe's '|' (or at `start` for the first cell).
-        std::size_t prev_end = bounds.empty()
-            ? start
-            : bounds.back().pipe_pos + 1;
-
-        // Scan backward from `i` looking for a cell spec.
-        std::size_t j = i;
-
-        // Optional style character [a d e m h l s]
-        if (j > prev_end) {
-            constexpr std::string_view STYLES = "ademhls";
-            if (STYLES.find(line[j - 1]) != std::string_view::npos) { --j; }
-        }
-        // Optional horizontal-alignment character: < ^ >
-        // May be preceded by '.' for vertical alignment: .< .^ .>
-        if (j > prev_end &&
-                (line[j-1] == '<' || line[j-1] == '^' || line[j-1] == '>')) {
-            --j;
-            if (j > prev_end && line[j-1] == '.') { --j; }
-        }
-        // Optional '+' (span marker – required when there are span digits)
-        if (j > prev_end && line[j-1] == '+') {
-            --j;
-            // Digits immediately before '+' (rowspan or colspan)
-            std::size_t num_end = j;
-            while (j > prev_end &&
-                   std::isdigit(static_cast<unsigned char>(line[j-1]))) { --j; }
-
-            if (j < num_end) {
-                // Digits found.  A preceding '.' means these are rowspan digits;
-                // otherwise they are colspan digits.
-                if (j > prev_end && line[j-1] == '.') {
-                    b.rowspan = std::stoi(line.substr(j, num_end - j));
-                    --j;  // consume '.'
-                    // Colspan digits before '.'
-                    std::size_t cs_end = j;
-                    while (j > prev_end &&
-                           std::isdigit(static_cast<unsigned char>(line[j-1]))) { --j; }
-                    if (j < cs_end) {
-                        b.colspan = std::stoi(line.substr(j, cs_end - j));
-                    }
-                } else {
-                    b.colspan = std::stoi(line.substr(j, num_end - j));
-                }
-            }
-        }
-
-        // A cell spec is valid ONLY when `j` reaches all the way back to
-        // `prev_end`, meaning the spec occupies the entire region between
-        // the previous cell's content and this pipe.  If there is any
-        // non-spec content in that region, reset to a plain pipe.
-        if (j != prev_end) {
-            j = i;
-            b.colspan = 1;
-            b.rowspan = 1;
-        }
-        b.spec_start = j;
-        bounds.push_back(b);
+// Only called for a non-empty run of decimal digits. Bound both the parsed
+// value and the expansion before allocating columns or synthesizing rows.
+static int table_span(std::string_view digits) {
+    int value = 0;
+    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    if (result.ec != std::errc{} || value > static_cast<int>(max_table_span)) {
+        throw std::length_error("table span limit exceeded");
     }
-
-    return bounds;
+    return value;
 }
 
-// Returns true when `line` is a table cell line.
-// A line is a cell line when it starts with '|' or starts with a valid
-// cell spec (digits / '.' / '+' / alignment / style) that ends in '|'.
-static bool is_table_cell_line(const std::string& line) {
-    if (line.empty()) { return false; }
-    if (line[0] == '|') { return true; }
+static const char* table_alignment(std::string_view spec, std::size_t& pos, bool vertical) {
+    const auto i = pos + (vertical ? 1 : 0);
+    if (i >= spec.size() || (vertical && spec[pos] != '.')) { return ""; }
+    const char c = spec[i];
+    if (c != '<' && c != '^' && c != '>') { return ""; }
+    pos = i + 1;
+    if (c == '<') { return vertical ? "top" : "left"; }
+    if (c == '^') { return vertical ? "middle" : "center"; }
+    return vertical ? "bottom" : "right";
+}
 
-    // Quick forward parse: look for [N][.M]+[align][style]| at the very start.
+struct CellBound {
+    std::size_t spec_start;
+    std::size_t pipe_pos;
+    int colspan = 1;
+    int rowspan = 1;
+    const char* halign = "";
+    const char* valign = "";
+    char style = 0;
+};
+
+static bool parse_cell_spec(std::string_view spec, CellBound& cell) {
     std::size_t i = 0;
-    bool has_spec = false;
-
-    // Optional colspan digits
-    if (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) {
-        while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) { ++i; }
-        has_spec = true;
-    }
-    // Optional '.' rowspan digits
-    if (i < line.size() && line[i] == '.') {
+    auto digits = [&]() {
+        const auto begin = i;
+        while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') { ++i; }
+        return spec.substr(begin, i - begin);
+    };
+    const auto cols = digits();
+    std::string_view rows;
+    if (i + 1 < spec.size() && spec[i] == '.' && spec[i + 1] >= '0' && spec[i + 1] <= '9') {
         ++i;
-        if (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) {
-            while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) { ++i; }
-            has_spec = true;
-        } else {
-            return false;
+        rows = digits();
+    }
+    if (!cols.empty() || !rows.empty()) {
+        if (i == spec.size() || spec[i] != '+') { return false; }
+        ++i;
+    }
+    cell.halign = table_alignment(spec, i, false);
+    cell.valign = table_alignment(spec, i, true);
+    if (i < spec.size() && table_styles.find(spec[i]) != std::string_view::npos) {
+        cell.style = spec[i++];
+    }
+    if (i != spec.size()) { return false; }
+    if (!cols.empty()) { cell.colspan = table_span(cols); }
+    if (!rows.empty()) { cell.rowspan = table_span(rows); }
+    return cell.colspan > 0 && cell.rowspan > 0;
+}
+
+// An empty result denotes a continuation line. Keep escaped pipes in the
+// original source and use the same spec grammar at every cell boundary.
+static void split_table_row_cells(std::string_view line, std::vector<CellBound>& bounds) {
+    bounds.clear();
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\' && i + 1 < line.size()) { ++i; continue; }
+        if (line[i] != '|') { continue; }
+        std::size_t j = i;
+        while (j > start && line[j - 1] != ' ' && line[j - 1] != '\t') { --j; }
+        if (bounds.empty() && !is_blank(line.substr(0, j))) { return; }
+        CellBound cell{j, i};
+        if (j != i && ((!bounds.empty() && j == start) ||
+                       !parse_cell_spec(line.substr(j, i - j), cell))) {
+            if (bounds.empty()) { return; }
+            cell = CellBound{i, i};
         }
+        bounds.push_back(cell);
+        start = i + 1;
     }
-    // '+' required when span digits were found
-    if (has_spec) {
-        if (i < line.size() && line[i] == '+') { ++i; }
-        else { return false; }
-    } else {
-        return false;
-    }
-    // Optional alignment
-    if (i < line.size() && (line[i]=='<' || line[i]=='^' || line[i]=='>')) { ++i; }
-    else if (i < line.size() && line[i] == '.' &&
-             i + 1 < line.size() &&
-             (line[i+1]=='<' || line[i+1]=='^' || line[i+1]=='>')) { i += 2; }
-    // Optional style
-    if (i < line.size()) {
-        constexpr std::string_view STYLES = "ademhls";
-        if (STYLES.find(line[i]) != std::string_view::npos) { ++i; }
-    }
-    return i < line.size() && line[i] == '|';
 }
 
 } // anonymous namespace
@@ -2257,10 +2205,7 @@ std::shared_ptr<Table> Parser::parse_table(
         //   ">1,^2,<3"       – alignment prefix (right, center, left)
         //   "1h,2e,3"        – column style suffix (h=header, e=emphasis, etc.)
         //   "~"              – auto-width column (width=0 signals auto)
-        std::string cols_str = cols_it->second;
-        // Handle repeat notation "3*" at the top level (e.g., "3*,2") – multiply
-        // a single spec by N.  Full repeat syntax is "N*specifier".
-        std::istringstream ss(cols_str);
+        std::istringstream ss(cols_it->second);
         std::string col;
         while (std::getline(ss, col, ',')) {
             trim(col);
@@ -2268,44 +2213,26 @@ std::shared_ptr<Table> Parser::parse_table(
 
             ColumnSpec spec;
 
-            // 1. Check for a repeat prefix "N*" (e.g., "3*>1m" or "3*")
-            // Distinguish: "3*>" (repeat=3, align=right) vs "3*1" (width=3, proportional)
+            // 1. Repeat prefix, e.g. "3*", "3*1" or "3*>1m".
             int repeat = 1;
             std::size_t ci = 0;
-            if (ci < col.size() && std::isdigit(static_cast<unsigned char>(col[ci]))) {
-                // Find the position one past the leading digit run
-                std::size_t star_pos = ci;
-                while (star_pos < col.size() && std::isdigit(static_cast<unsigned char>(col[star_pos]))) {
-                    ++star_pos;
-                }
-                // A repeat prefix looks like "N*" where what follows is either
-                // end-of-string or a non-digit (alignment char, style, etc.).
-                bool is_repeat_prefix =
-                    star_pos < col.size() && col[star_pos] == '*' &&
-                    (star_pos + 1 >= col.size() ||
-                     !std::isdigit(static_cast<unsigned char>(col[star_pos + 1])));
-                if (is_repeat_prefix) {
-                    repeat = std::stoi(col.substr(0, star_pos));
-                    col    = col.substr(star_pos + 1);
-                    ci = 0;
-                }
+            const auto star = col.find_first_not_of("0123456789");
+            if (star > 0 && star < col.size() && col[star] == '*') {
+                repeat = table_span(std::string_view(col).substr(0, star));
+                ci = star + 1;
             }
 
-            // 2. Alignment prefix character: '<' left, '^' center, '>' right
-            if (ci < col.size()) {
-                if (col[ci] == '<') { spec.halign = "left";   ++ci; }
-                else if (col[ci] == '^') { spec.halign = "center"; ++ci; }
-                else if (col[ci] == '>') { spec.halign = "right";  ++ci; }
-            }
+            // 2. Optional horizontal and vertical alignment.
+            spec.halign = table_alignment(col, ci, false);
+            spec.valign = table_alignment(col, ci, true);
 
             // 3. Width (integer, or '~' for auto-width)
             if (ci < col.size() && col[ci] == '~') {
                 spec.width = 0;  // 0 signals auto-width
                 ++ci;
             } else if (ci < col.size() && std::isdigit(static_cast<unsigned char>(col[ci]))) {
-                std::size_t pos = 0;
-                try { spec.width = std::stoi(col.substr(ci), &pos); ci += pos; }
-                catch (...) { spec.width = 1; }
+                const auto width = std::from_chars(col.data() + ci, col.data() + col.size(), spec.width);
+                ci = static_cast<std::size_t>(width.ptr - col.data());
             } else {
                 spec.width = 1;
             }
@@ -2318,17 +2245,13 @@ std::shared_ptr<Table> Parser::parse_table(
 
             // 5. Style character suffix: d(efault), s(trong/bold), e(mphasis),
             //    m(onospace), h(eader), l(iteral), a(sDoc)
-            if (ci < col.size()) {
-                static const std::string STYLE_CHARS = "dsemhla";
-                if (STYLE_CHARS.find(col[ci]) != std::string::npos) {
-                    spec.style = std::string(1, col[ci]);
-                }
+            if (ci < col.size() && table_styles.find(col[ci]) != std::string_view::npos) {
+                spec.style = col[ci];
             }
 
             // A short input such as [cols="2147483647*"] must not expand to
             // an unbounded number of heap-allocated column descriptions.
-            constexpr std::size_t max_columns = 4096;
-            if (static_cast<std::size_t>(repeat) > max_columns - tbl->column_specs().size()) {
+            if (static_cast<std::size_t>(repeat) > max_table_span - tbl->column_specs().size()) {
                 throw std::length_error("table column limit exceeded");
             }
             for (int r = 0; r < repeat; ++r) {
@@ -2339,79 +2262,44 @@ std::shared_ptr<Table> Parser::parse_table(
 
     auto raw_lines = read_delimited_lines(reader, doc, *opener);
 
-    // Auto-detect implicit header: a blank line immediately following the first
-    // group of row lines signals that those rows are the header, matching the
-    // upstream Asciidoctor Ruby converter behaviour.
-    // [%noheader] / [options="noheader"] suppresses this auto-detection.
-    if (!has_header && !no_header) {
-        bool seen_row = false;
-        for (const auto& ln : raw_lines) {
-            if (is_table_cell_line(ln)) {
-                seen_row = true;
-            } else if (seen_row && is_blank(ln)) {
-                has_header = true;
-                break;
-            }
-        }
-    }
-
-    // Determine the expected number of columns.
-    // If a [cols] attribute provided the column specs we already know ncols.
-    // Otherwise infer from the first row that has content, counting the logical
-    // column width (accounting for any colspan cell specs).
+    // A cell occupies [column, column + colspan) until the exclusive row
+    // index stored below. Ordinary tables need no occupancy allocation.
     std::size_t ncols = tbl->column_specs().size();
-    if (ncols == 0) {
-        for (const auto& ln : raw_lines) {
-            if (is_blank(ln) || !is_table_cell_line(ln)) { continue; }
-            auto bounds = split_table_row_cells(ln);
-            for (const auto& b : bounds) { ncols += b.colspan; }
-            break;
-        }
-        if (ncols == 0) { ncols = 1; }
-    }
-
-    // Build rows by accumulating cells across lines.
-    //
-    // AsciiDoc allows cells to be written one-per-line OR several-per-line;
-    // a row is completed whenever `ncols` logical columns have been gathered
-    // (each cell contributes cell.colspan logical columns).  The blank line
-    // separates the header group from the body.
-    //
-    // Multi-line cell content is supported: lines that do not start a new
-    // cell (i.e. are not cell-start lines) are appended to the source of
-    // the last open cell, separated by a single space.  This handles the
-    // common case where the DocBook-to-AsciiDoc XSL emits each entry on
-    // its own line followed by continuation lines for block-level content
-    // (inline images, extra paragraphs, etc.).
-    //
-    // Blank line semantics:
-    //   - A blank line that arrives when there is no pending partial row
-    //     (pending.empty()) ends the header group (header/body separator).
-    //   - A blank line that arrives in the middle of a row (pending not
-    //     empty, pending_cols < ncols) is treated as whitespace within the
-    //     last open cell – it does NOT commit the row or end the header.
-    //
-    // Cell spec prefixes like "N+|" (colspan N), ".N+|" (rowspan N),
-    // "N.M+|" (colspan N, rowspan M) are parsed and stored on the cell.
-    //
-    // Upstream reference:
-    //   https://github.com/asciidoctor/asciidoctor (lib/asciidoctor/converter/*)
-    std::vector<std::shared_ptr<TableCell>> pending;
-    bool in_header_group = has_header;
-    std::size_t pending_cols = 0;  // logical column count including colspans
-
+    std::vector<std::size_t> occupied_until;
+    std::size_t column = 0;
+    std::size_t row_index = 0;
+    std::size_t covered_rows = 0;
+    TableRow pending;
     auto commit_row = [&]() {
-        if (pending.empty()) { return; }
-        TableRow row;
-        for (auto& c : pending) { row.add_cell(c); }
-        pending.clear();
-        pending_cols = 0;
-        if (in_header_group) {
-            tbl->head_rows().push_back(std::move(row));
+        if (has_header && !no_header && row_index == 0) {
+            for (const auto& cell : pending.cells()) { cell->set_cell_context(TableCellContext::Head); }
+            tbl->head_rows().push_back(std::move(pending));
         } else {
-            tbl->body_rows().push_back(std::move(row));
+            tbl->body_rows().push_back(std::move(pending));
+        }
+        pending = TableRow{};
+        ++row_index;
+        column = 0;
+    };
+
+    // A row covered entirely by earlier cells has no pipe of its own. Emit
+    // those rows even at EOF, but bound the total expansion per table.
+    auto advance_column = [&]() {
+        for (;;) {
+            while (column < occupied_until.size() && occupied_until[column] > row_index) {
+                ++column;
+            }
+            if (column < ncols) { return; }
+            if (pending.cells().empty() && ++covered_rows > max_table_span) {
+                throw std::length_error("table covered row limit exceeded");
+            }
+            commit_row();
         }
     };
+
+    std::vector<CellBound> bounds;
+    TableCell* last = nullptr;
+    std::string cell_text;
 
     // Raw table input is consumed without directive expansion, one physical
     // line at a time. A non-primary opener leaves all cells unmapped.
@@ -2419,32 +2307,38 @@ std::shared_ptr<Table> Parser::parse_table(
     for (const auto& row_line : raw_lines) {
         if (row_number) { ++row_number; }
         if (is_blank(row_line)) {
-            if (pending.empty()) {
-                // Blank line between complete rows: end the header group.
-                in_header_group = false;
+            // A blank between completed rows separates the initial header
+            // group. Explicit header means just row one, even without a blank.
+            if (!has_header && !no_header && pending.cells().empty() &&
+                    !tbl->has_header() && !tbl->body_rows().empty()) {
+                tbl->head_rows().swap(tbl->body_rows());
+                for (const auto& row : tbl->head_rows()) {
+                    for (const auto& cell : row.cells()) { cell->set_cell_context(TableCellContext::Head); }
+                }
             }
-            // Blank lines within a partial row are silently absorbed;
-            // they do not commit the row or change the header group state.
             continue;
         }
-        if (!is_table_cell_line(row_line)) {
-            // Continuation line (not a cell-start line): append its text to
-            // the last open cell so that multi-line cell content is preserved.
-            if (!pending.empty()) {
-                auto& last = pending.back();
-                std::string src = last->source();
-                if (!src.empty()) { src += ' '; }
-                std::string cont = row_line;
-                trim(cont);
-                src += cont;
-                last->set_source(src);
+        split_table_row_cells(row_line, bounds);
+        if (bounds.empty()) {
+            // A continuation may belong to the last cell of a completed row.
+            if (last) {
+                if (!cell_text.empty()) { cell_text += ' '; }
+                const auto begin = row_line.find_first_not_of(" \t");
+                const auto end = row_line.find_last_not_of(" \t");
+                cell_text.append(row_line, begin, end - begin + 1);
                 last->set_source_range(last->source_range().first, row_number);
             }
             continue;
         }
 
-        // Parse all cell boundaries on this line.
-        auto bounds = split_table_row_cells(row_line);
+        if (ncols == 0) {
+            for (const auto& cell : bounds) {
+                if (static_cast<std::size_t>(cell.colspan) > max_table_span - ncols) {
+                    throw std::length_error("table column limit exceeded");
+                }
+                ncols += cell.colspan;
+            }
+        }
         for (std::size_t bi = 0; bi < bounds.size(); ++bi) {
             const auto& b  = bounds[bi];
             // Cell content: from (pipe_pos + 1) to the start of the next
@@ -2454,33 +2348,34 @@ std::shared_ptr<Table> Parser::parse_table(
                 ? bounds[bi + 1].spec_start
                 : row_line.size();
 
-            std::string cell_text = row_line.substr(content_start,
-                                                    content_end - content_start);
+            if (last) { last->set_source(std::move(cell_text)); }
+            cell_text.assign(row_line, content_start, content_end - content_start);
             trim(cell_text);
 
             auto cell = std::make_shared<TableCell>();
             cell->set_source_range(row_number, row_number);
-            cell->set_source(cell_text);
             cell->set_colspan(b.colspan);
             cell->set_rowspan(b.rowspan);
-            if (in_header_group) {
-                cell->set_cell_context(TableCellContext::Head);
-            }
-            pending.push_back(std::move(cell));
-            pending_cols += b.colspan;
+            if (*b.halign) { cell->set_halign(b.halign); }
+            if (*b.valign) { cell->set_valign(b.valign); }
+            if (b.style) { cell->set_style(std::string(1, b.style)); }
+            last = cell.get();
+            pending.add_cell(std::move(cell));
 
-            // Commit a full row as soon as we have ncols logical columns.
-            if (pending_cols >= ncols) {
-                commit_row();
+            // Keep malformed over-wide spans in the AST for consumers to
+            // diagnose, but never write outside the declared table width.
+            const auto end = std::min(ncols, column + static_cast<std::size_t>(b.colspan));
+            if (b.rowspan > 1) {
+                if (occupied_until.empty()) { occupied_until.resize(ncols); }
+                std::fill(occupied_until.begin() + column, occupied_until.begin() + end,
+                          row_index + static_cast<std::size_t>(b.rowspan));
             }
+            column = end;
+            advance_column();
         }
     }
-    // Flush any trailing partial row (malformed table or last row without
-    // a trailing newline) into the body.
-    if (!pending.empty()) {
-        in_header_group = false;
-        commit_row();
-    }
+    if (last) { last->set_source(std::move(cell_text)); }
+    if (!pending.cells().empty()) { commit_row(); }
 
     return tbl;
 }

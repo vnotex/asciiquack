@@ -13,11 +13,13 @@
 #include "substitutors.hpp"
 #include "outbuf.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #ifdef ASCIIQUACK_USE_ULIGHT
 #include "ulight/ulight.h"
@@ -966,7 +968,7 @@ private:
 
         // Compute total proportional width so we can convert to CSS percentages.
         // If all widths are 0 (auto-width), skip colgroup entirely.
-        int total_width = 0;
+        long long total_width = 0;
         bool all_auto = true;
         for (const auto& cs : col_specs) {
             if (cs.width > 0) { total_width += cs.width; all_auto = false; }
@@ -983,14 +985,6 @@ private:
             return std::string("width: ") + buf;
         };
 
-        // Build a map from column index → CSS halign class using column specs.
-        auto col_halign = [&](std::size_t col_idx) -> std::string {
-            if (col_idx < col_specs.size() && !col_specs[col_idx].halign.empty()) {
-                return "halign-" + col_specs[col_idx].halign;
-            }
-            return "halign-left";
-        };
-
         if (!col_specs.empty()) {
             out << "<colgroup>\n";
             for (const auto& cs : col_specs) {
@@ -1004,86 +998,65 @@ private:
             out << "</colgroup>\n";
         }
 
-        // thead
-        if (table.has_header()) {
-            out << "<thead>\n";
-            for (const auto& row : table.head_rows()) {
+        // Row cells contain only origins. Skip columns occupied by earlier
+        // rowspans before applying column defaults to this cell.
+        std::vector<std::size_t> occupied_until;
+        std::size_t row_index = 0;
+        const ColumnSpec defaults;
+        auto render_rows = [&](const std::vector<TableRow>& rows, const char* section, bool head) {
+            if (rows.empty()) { return; }
+            out << "<" << section << ">\n";
+            for (const auto& row : rows) {
                 out << "<tr>\n";
                 std::size_t col_pos = 0;
                 for (const auto& cell : row.cells()) {
-                    const int cs = cell->colspan();
-                    const int rs = cell->rowspan();
-                    out << "<th class=\"tableblock " << col_halign(col_pos) << " valign-top\"";
-                    if (cs > 1) { out << " colspan=\"" << cs << "\""; }
-                    if (rs > 1) { out << " rowspan=\"" << rs << "\""; }
-                    out << ">" << subs(cell->source(), doc) << "</th>\n";
-                    col_pos += static_cast<std::size_t>(cs);
-                }
-                out << "</tr>\n";
-            }
-            out << "</thead>\n";
-        }
-
-        // tbody
-        if (!table.body_rows().empty()) {
-            out << "<tbody>\n";
-            for (const auto& row : table.body_rows()) {
-                out << "<tr>\n";
-                std::size_t col_pos = 0;
-                for (const auto& cell : row.cells()) {
-                    const int cs = cell->colspan();
-                    const int rs = cell->rowspan();
-                    // Determine alignment: cell-level overrides column spec
-                    std::string halign = cell->halign().empty()
-                                         ? col_halign(col_pos)
-                                         : "halign-" + cell->halign();
-                    // Column style 'h' makes the cell a header cell
-                    bool is_header_col = (col_pos < col_specs.size() &&
-                                          col_specs[col_pos].style == "h");
-                    std::string span_attrs;
-                    if (cs > 1) { span_attrs += " colspan=\"" + std::to_string(cs) + "\""; }
-                    if (rs > 1) { span_attrs += " rowspan=\"" + std::to_string(rs) + "\""; }
-                    if (is_header_col) {
-                        out << "<th class=\"tableblock " << halign << " valign-top\""
-                            << span_attrs << ">"
-                            << "<p class=\"tableblock\">"
-                            << subs(cell->source(), doc)
-                            << "</p></th>\n";
-                    } else {
-                        out << "<td class=\"tableblock " << halign << " valign-top\""
-                            << span_attrs << ">"
-                            << "<p class=\"tableblock\">"
-                            << subs(cell->source(), doc)
-                            << "</p></td>\n";
+                    while (col_pos < occupied_until.size() && occupied_until[col_pos] > row_index) {
+                        ++col_pos;
                     }
-                    col_pos += static_cast<std::size_t>(cs);
-                }
-                out << "</tr>\n";
-            }
-            out << "</tbody>\n";
-        }
-
-        // tfoot
-        if (table.has_footer()) {
-            out << "<tfoot>\n";
-            for (const auto& row : table.foot_rows()) {
-                out << "<tr>\n";
-                std::size_t col_pos = 0;
-                for (const auto& cell : row.cells()) {
+                    const auto& col = col_pos < col_specs.size() ? col_specs[col_pos] : defaults;
+                    const auto& halign = cell->halign().empty() ? col.halign : cell->halign();
+                    const auto& valign = cell->valign().empty() ? col.valign : cell->valign();
+                    const auto& style = cell->style().empty() ? col.style : cell->style();
+                    const char* tag = head || style == "h" ? "th" : "td";
                     const int cs = cell->colspan();
                     const int rs = cell->rowspan();
-                    out << "<td class=\"tableblock " << col_halign(col_pos) << " valign-top\"";
+                    out << "<" << tag << " class=\"tableblock halign-"
+                        << (halign.empty() ? "left" : halign.c_str()) << " valign-"
+                        << (valign.empty() ? "top" : valign.c_str()) << "\"";
                     if (cs > 1) { out << " colspan=\"" << cs << "\""; }
                     if (rs > 1) { out << " rowspan=\"" << rs << "\""; }
-                    out << "><p class=\"tableblock\">"
-                        << subs(cell->source(), doc)
-                        << "</p></td>\n";
-                    col_pos += static_cast<std::size_t>(cs);
+                    out << ">";
+                    if (style == "l") {
+                        out << "<div class=\"literal\"><pre>" << sub_specialchars(cell->source())
+                            << "</pre></div>";
+                    } else {
+                        if (!head) { out << "<p class=\"tableblock\">"; }
+                        const char* wrap = style == "s" ? "strong" : style == "e" ? "em" :
+                                           style == "m" ? "code" : nullptr;
+                        if (wrap) { out << "<" << wrap << ">"; }
+                        out << subs(cell->source(), doc);
+                        if (wrap) { out << "</" << wrap << ">"; }
+                        if (!head) { out << "</p>"; }
+                    }
+                    out << "</" << tag << ">\n";
+
+                    const auto end = col_pos + static_cast<std::size_t>(cs);
+                    if (rs > 1 && col_pos < col_specs.size()) {
+                        if (occupied_until.empty()) { occupied_until.resize(col_specs.size()); }
+                        std::fill(occupied_until.begin() + col_pos,
+                                  occupied_until.begin() + std::min(end, col_specs.size()),
+                                  row_index + static_cast<std::size_t>(rs));
+                    }
+                    col_pos = end;
                 }
                 out << "</tr>\n";
+                ++row_index;
             }
-            out << "</tfoot>\n";
-        }
+            out << "</" << section << ">\n";
+        };
+        render_rows(table.head_rows(), "thead", true);
+        render_rows(table.body_rows(), "tbody", false);
+        render_rows(table.foot_rows(), "tfoot", false);
 
         out << "</table>\n";
     }

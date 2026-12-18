@@ -375,11 +375,15 @@ static void test_source_map_boundaries() {
 }
 
 static void test_parser_expansion_limits() {
-    begin_test("parser: limit column expansion and recursive blocks");
+    begin_test("parser: limit table expansion and recursive blocks");
     using namespace asciiquack;
     std::string nested;
     for (int i = 0; i < 100; ++i) { nested += (i % 2 ? "****\n" : "====\n"); }
-    for (const auto& source : {std::string("[cols=\"2147483647*\"]\n|===\n|A\n|==="), nested}) {
+    for (const auto& source : {std::string("[cols=\"2147483647*\"]\n|===\n|A\n|==="),
+                               std::string("|===\n.2147483647+|A\n|==="),
+                               std::string("|===\n|A 999999999999999999999+|B\n|==="),
+                               std::string("|===\n4096+|A |B\n|==="),
+                               std::string("|===\n.4096+|A\n.3+|B\n|==="), nested}) {
         bool limited = false;
         try { (void)Parser::parse_string(source); }
         catch (const std::length_error&) { limited = true; }
@@ -3315,6 +3319,101 @@ static void test_table_rowspan_colspan_combined() {
     EXPECT_CONTAINS(out, "colspan=\"2\"");
     EXPECT_CONTAINS(out, "big");
 
+    end_test();
+}
+
+static void test_table_active_spans() {
+    begin_test("parser: mixed spans skip occupied columns and retain cell source lines");
+    using namespace asciiquack;
+    ParseOptions opts;
+    opts.sourcemap = true;
+    const auto doc = Parser::parse_string(
+        "[cols=\"<1,2*1,>.^1h\",options=\"header\"]\n"
+        "|===\n"
+        "|A |B |C |D\n"
+        "|left 2.2+^.>s|big |first\n"
+        ".2+|down\n"
+        "|second\n"
+        "|C |D |E\n"
+        "|F |G |H |I\n"
+        "|===\n", opts);
+    EXPECT_EQ(doc->blocks().size(), 1u);
+    if (!doc->has_blocks()) { end_test(); return; }
+    const auto table = std::dynamic_pointer_cast<Table>(doc->blocks()[0]);
+    EXPECT(table);
+    if (!table) { end_test(); return; }
+    EXPECT_EQ(table->column_specs().size(), 4u);
+    EXPECT_EQ(table->head_rows().size(), 1u);
+    const auto& rows = table->body_rows();
+    EXPECT_EQ(rows.size(), 4u);
+    if (rows.size() == 4) {
+        EXPECT_EQ(rows[0].cells().size(), 3u);
+        EXPECT_EQ(rows[1].cells().size(), 2u);
+        EXPECT_EQ(rows[2].cells().size(), 3u);
+        EXPECT_EQ(rows[3].cells().size(), 4u);
+        if (rows[0].cells().size() == 3) {
+            EXPECT_EQ(rows[0].cells()[0]->source(), "left");
+            const auto& big = *rows[0].cells()[1];
+            EXPECT_EQ(big.source(), "big");
+            EXPECT_EQ(big.colspan(), 2);
+            EXPECT_EQ(big.rowspan(), 2);
+            EXPECT_EQ(big.style(), "s");
+            EXPECT_EQ(big.halign(), "center");
+            EXPECT_EQ(big.valign(), "bottom");
+            expect_range(big, 4, 4);
+        }
+        if (rows[1].cells().size() == 2) {
+            EXPECT_EQ(rows[1].cells()[1]->source(), "second");
+            expect_range(*rows[1].cells()[1], 6, 6);
+        }
+    }
+    const auto out = convert_to_html5(*doc);
+    EXPECT_CONTAINS(out, "halign-center valign-bottom\" colspan=\"2\" rowspan=\"2\">");
+    EXPECT_CONTAINS(out, "<strong>big</strong>");
+    EXPECT_CONTAINS(out, "<th class=\"tableblock halign-right valign-middle\"><p class=\"tableblock\">second");
+    end_test();
+}
+
+static void test_table_covered_rows() {
+    begin_test("parser: synthesize fully covered rows between cells and at the end");
+    using namespace asciiquack;
+    const auto doc = Parser::parse_string(
+        "|===\n.2+|first .3+|second\n|third\n2.2+|last\n|===\n");
+    EXPECT_EQ(doc->blocks().size(), 1u);
+    if (!doc->has_blocks()) { end_test(); return; }
+    const auto table = std::dynamic_pointer_cast<Table>(doc->blocks()[0]);
+    EXPECT(table);
+    if (!table) { end_test(); return; }
+    const auto& rows = table->body_rows();
+    EXPECT_EQ(rows.size(), 5u);
+    if (rows.size() == 5) {
+        EXPECT_EQ(rows[0].cells().size(), 2u);
+        EXPECT(rows[1].cells().empty());
+        EXPECT_EQ(rows[2].cells().size(), 1u);
+        EXPECT_EQ(rows[3].cells().size(), 1u);
+        EXPECT(rows[4].cells().empty());
+    }
+    const auto out = convert_to_html5(*doc);
+    EXPECT_CONTAINS(out, "rowspan=\"3\"");
+    EXPECT_CONTAINS(out, "<tr>\n</tr>\n</tbody>");
+    end_test();
+}
+
+static void test_table_cell_boundaries() {
+    begin_test("html5: compact cell text, escaped pipes and explicit cell styles");
+    const auto out = html(
+        "[%header]\n|===\n|a|ends|x2+\n"
+        "h|Key |a\\|b e|value\n"
+        "l|<tag> 2+>m|wide\n|===\n");
+    EXPECT_CONTAINS(out, ">a</th>");
+    EXPECT_CONTAINS(out, ">ends</th>");
+    EXPECT_CONTAINS(out, ">x2+</th>");
+    EXPECT_CONTAINS(out, "<th class=\"tableblock halign-left valign-top\"><p class=\"tableblock\">Key");
+    EXPECT_CONTAINS(out, "<em>value</em>");
+    EXPECT_CONTAINS(out, "<pre>&lt;tag&gt;</pre>");
+    EXPECT_CONTAINS(out, "halign-right valign-top\" colspan=\"2\"><p class=\"tableblock\"><code>wide</code>");
+    EXPECT_NOT_CONTAINS(html("[%noheader]\n|===\n|A |B\n\n|C |D\n|===\n"), "<thead>");
+    EXPECT_NOT_CONTAINS(html("[cols=\"2*\"]\n|===\n|A\n\n|B\n|===\n"), "<thead>");
     end_test();
 }
 
@@ -7487,6 +7586,9 @@ int main(int argc, char* argv[]) {
     test_table_normal_pipe_not_spec();
     test_table_rowspan_html();
     test_table_rowspan_colspan_combined();
+    test_table_active_spans();
+    test_table_covered_rows();
+    test_table_cell_boundaries();
     test_table_multiline_cell_continuation();
     test_table_multiline_cell_inline_image();
     test_table_leading_blank_no_header();
